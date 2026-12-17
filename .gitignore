@@ -1,0 +1,24 @@
+# Local workspace planning & agent rules (never commit)
+AGENTS.md
+PLAN.md
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Local runtime state & audit logs
+.freehand-box/
+*.log
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
