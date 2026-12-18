@@ -11,11 +11,19 @@ readme = "README.md"
 keywords = ["freehand", "agent-harness", "sandbox", "windows", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
+[lib]
+name = "freehand_box"
+path = "src/lib.rs"
+
 [[bin]]
 name = "freehand-box"
 path = "src/main.rs"
 
 [dependencies]
+basic-toml = "0.1"
+portable-pty = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [profile.release]
 lto = true
