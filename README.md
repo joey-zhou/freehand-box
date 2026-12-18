@@ -13,6 +13,10 @@
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
 [![Status](https://img.shields.io/badge/Status-v0.1.0%20Ready-brightgreen.svg)](#roadmap)
 
+<br/>
+
+<img src="./docs/assets/demo-windows-split.gif" alt="freehand-box vs upstream FreeHand on native Windows 11: 2.44ms ConPTY startup, red-border sandbox block, and $0.05 hard budget halt" width="920"/>
+
 </div>
 
 ---

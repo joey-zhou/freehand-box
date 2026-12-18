@@ -13,6 +13,10 @@
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
 [![Status](https://img.shields.io/badge/Status-v0.1.0%20就绪-brightgreen.svg)](#路线图)
 
+<br/>
+
+<img src="./docs/assets/demo-windows-split.gif" alt="freehand-box 与上游 FreeHand 原生 Windows 11 分屏对比：2.44ms ConPTY 秒启、红框沙盒拦截与 $0.05 硬预算熔断" width="920"/>
+
 </div>
 
 ---
