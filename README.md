@@ -2,7 +2,7 @@
 
 # freehand-box
 
-**Cross-Platform `<5MB` Zero-Dependency Rust Sandboxed Runtime for [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand)**  
+**Cross-Platform `<5MB` Pure Rust Sandboxed Runtime for [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand)**  
 *Workspace Allowlist · Interactive High-Risk Command Approval · Live Cost Hard Circuit Breaker · Native Windows ConPTY (Zero WSL2)*
 
 [English](./README.md) | [简体中文](./README_CN.md) | [Architecture](./docs/ARCHITECTURE.md)
@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-Active%20Development-yellow.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.1.0%20Ready-brightgreen.svg)](#roadmap)
 
 </div>
 
@@ -25,13 +25,13 @@ However, adopting upstream `freehand-ai` on real developer machines exposes thre
 
 | Dimension | Upstream `microsoft/FreeHand` (Python) | `freehand-box` (Rust Sandboxed Runtime) |
 | :--- | :--- | :--- |
-| **Execution Safety & Sandbox** | Explicitly warns *"Freehand has no sandbox: the model's commands run with your permissions and nothing asks first"* | **Safe-by-default workspace allowlist** + **interactive red-border approval gate** for destructive shell commands, secret paths (`.env`, `~/.ssh`), and untrusted egress |
-| **Budget Governance** | Passive context/cost/time display meter only | **Live TUI Context/Cost/Time HUD + Hard USD/Token Circuit Breaker** that halts runaway loops before burning your API balance |
-| **Windows & Distribution** | Python 3.10+ & Unix PTY; requires WSL on Windows | **Single `<5MB` native Rust binary** (`<10ms` cold start, zero Python, **native Windows 10/11 ConPTY without WSL2**, plus macOS & Linux PTY) |
-| **Security Hook Ecosystem** | Standalone prompt loop | **Pluggable Pre-Exec Security Hook SPI** — optionally chain external firewalls like [`hookwall`](https://github.com/joey-zhou/hookwall) or local CPU ONNX prompt-injection filters |
-| **Model & Gateway Flexibility** | Core API-key providers | Unified OpenAI / Anthropic / Gemini / OpenRouter / **Local Ollama & LM Studio** & custom enterprise gateway presets |
+| **Execution Safety & Sandbox** | Explicitly warns *"Freehand has no sandbox: the model's commands run with your permissions and nothing asks first"* | **Safe-by-default workspace allowlist** (blocks `..`, cross-drive, symlink/junction escapes) + **inline red-border approval gate** for destructive commands, secret paths (`.env`, `~/.ssh`, `~/.aws`, browser stores), and hidden Unicode (`U+E0000`) injection |
+| **Budget Governance** | Passive context/cost/time display meter only | **Live Compact Context/Cost/Time HUD + Hard USD Circuit Breaker (`--max-cost`)** enforced before every model request |
+| **Windows & Distribution** | Python 3.10+ & Unix PTY; requires WSL on Windows | **Single `<5MB` native Rust binary** (`<10ms` doctor ready, zero Python, **native Windows 10/11 ConPTY without WSL2**, plus macOS & Linux PTY) |
+| **Security Hook Ecosystem** | Standalone prompt loop | **Pluggable Pre-Exec Security Hook SPI** — one-flag chaining to [`hookwall`](https://github.com/joey-zhou/hookwall) (`--hook-preset hookwall`) or local CPU ONNX classifiers such as [`shield-onnx-bi`](https://github.com/joey-zhou/shield-onnx-bi) (`--hook-preset shield-onnx-bi`), Fail-Closed by default |
+| **Model & Gateway Flexibility** | Core API-key providers | Unified OpenAI / Anthropic / Gemini / OpenRouter / **Local Ollama & LM Studio** & custom OpenAI-compatible gateways (`ureq` + `rustls`, zero `tokio`/OpenSSL) |
 
-> **Independent Community Project Notice**: `freehand-box` is an independent community Rust implementation inspired by the FreeHand paper and [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) (not affiliated with Microsoft or Microsoft Research). It preserves the minimalist FreeHand agent loop while adding cross-platform sandboxing, hard cost limits, and native Windows support.
+> **Independent Community Project Notice**: `freehand-box` is an independent community Rust implementation inspired by the FreeHand paper and [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) (not affiliated with Microsoft or Microsoft Research). It preserves the minimalist FreeHand agent loop while adding cross-platform sandboxing, hard cost limits, and native Windows ConPTY support.
 
 ---
 
@@ -39,52 +39,94 @@ However, adopting upstream `freehand-ai` on real developer machines exposes thre
 
 ```mermaid
 flowchart LR
-    User["Developer Terminal\n(Windows / macOS / Linux)"] --> Harness["FreeHand Minimalist Loop\n(~200-word prompt + Model-Managed Context)"]
+    User["Developer Terminal\n(Windows / macOS / Linux)"] --> Harness["FreeHand Minimalist Loop\n(~200-word prompt + manage_context pruning)"]
     Harness --> Meter["Live Context / Cost / Time HUD\n+ Hard USD Circuit Breaker"]
-    Meter --> Provider["Model Provider Layer\n(OpenAI / Anthropic / Gemini / Ollama)"]
-    Harness -->|Proposed Shell Command| Guard["Sandbox & Policy Gate\n(Workspace Allowlist + Secret/Destructive Rules)"]
-    Guard -.->|Optional Pre-Exec SPI| ExtHook["External Guard Hook\n(e.g. hookwall / Local ONNX)"]
-    Guard -->|High-Risk Hit| Prompt["Interactive Red-Border Approval\n([Y] Allow Once / [N] Deny / [E] Edit)"]
+    Meter --> Provider["Model Provider Layer\n(OpenAI / Anthropic / Gemini / OpenRouter / Ollama)"]
+    Harness -->|Proposed Shell Command| Guard["Sandbox & Policy Gate\n(Workspace Allowlist + Secret/Destructive/Unicode Rules)"]
+    Guard -.->|Optional Pre-Exec SPI| ExtHook["External Guard Hook\n(hookwall / shield-onnx-bi, Fail-Closed)"]
+    Guard -->|High-Risk Hit| Prompt["Inline Red-Border Approval\n([Y] Allow Once / [N] Deny / [E] Edit)"]
     Guard -->|Allowed| PTY["Native PTY Engine\n(Windows ConPTY / Unix PTY)"]
-    PTY -->|Bounded Output| Harness
+    PTY -->|Sanitized Bounded Output| Harness
 ```
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail rules, ConPTY/Unix PTY abstraction, cost-meter state machine, and external hook protocol.
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail rules, ConPTY/Unix PTY abstraction, nano-USD cost-meter state machine, and external hook JSON protocol.
 
 ---
 
-## Planned Features
+## Features
 
-- **Cross-Platform Safe-by-Default Sandbox (`--policy`)**
-  - Confines file writes and deletions strictly inside the configured workspace root; blocks reads/exfiltration of `.env`, `~/.ssh`, `~/.aws`, and credential stores unless explicitly approved.
-  - Intercepts destructive commands (`rm -rf`, `git push --force`, `Remove-Item -Recurse -Force`, piped `curl | sh`) with an instant 1-key interactive approval box.
-- **Hard Token & Cost Circuit Breaker (`--max-cost`)**
-  - Real-time terminal HUD showing context fill %, elapsed time, and exact session USD spend—automatically pausing execution if a single session or turn exceeds your configured dollar cap.
-- **Native Windows ConPTY + Zero-Python Single Binary**
-  - Ships as a single statically linked `<5MB` executable for Windows x64/ARM64, macOS, and Linux—no Python virtualenv, no WSL2 required, `<10ms` startup.
-- **Faithful FreeHand Minimalist Loop**
-  - Keeps the exact single-shell, ~200-word runtime prompt, and model-managed context pruning philosophy—zero bloated multi-agent orchestration overhead.
-- **External Security Hook SPI**
-  - Optional pre-execution JSON hook over `stdin`/`stdout` or local loopback HTTP to connect dedicated guardrails such as `hookwall` or local CPU ONNX classifiers (`shield-onnx-bi`).
+- **Cross-Platform Safe-by-Default Sandbox (`--policy`, `--workspace`)**
+  - Canonicalizes every target path against the workspace root to block `..` traversal, `cd ..`, cross-drive/UNC access, and symlink/NTFS junction escapes (including uncreated files under escaped links and broken symlinks).
+  - Denies unapproved access to `.env`/`.env.*` (while allowing `.env.example`), `~/.ssh`, `~/.aws`, `~/.kube/config`, private keys (`.pem`/`.key`), and browser credential stores.
+  - Intercepts destructive commands (`rm -rf`, `Remove-Item -Recurse -Force`, `rmdir /s /q`, `git push --force`, `curl | sh`, `irm | iex`, `powershell -EncodedCommand`, `curl -d @...`) and invisible Unicode smuggling (`U+E0000..U+E007F`, Bidi overrides, zero-width chars) with an inline terminal red-border approval box (`[Y]` Allow Once / `[N]` Deny / `[E]` Edit & Re-check).
+- **Hard USD Circuit Breaker & Live HUD (`--max-cost`)**
+  - Exact integer nano-USD accounting across OpenAI, Anthropic, Gemini, OpenRouter, and zero-cost local Ollama/LM Studio models.
+  - Enforced before every model call; halts cleanly with a structured bill summary and resume hint when the cap is reached.
+- **Native Windows ConPTY & Unix PTY**
+  - Auto-detects PowerShell 7 (`pwsh`), Windows PowerShell, Git Bash (explicitly excluding WSL `System32\bash.exe`), `cmd`, `zsh`, `bash`, and `sh`.
+  - Enforces per-command timeout kills, ANSI/OSC sanitization, and UTF-8 safe byte truncation.
+- **Faithful FreeHand Minimalist Loop (`freehand-box run`)**
+  - ~200-word system prompt, single `shell` tool, and model-managed context pruning/compaction (`manage_context`) in both single-shot and interactive REPL modes.
+- **One-Line External Security Hook SPI (`--hook-preset`)**
+  - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1` HTTP), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
 
 ---
 
 ## Quick Start
 
-> **Note**: This repository is currently at the initial scaffold stage (`v0.1.0`). All dependencies resolve strictly from public crates.io—100% self-contained after `git clone`. Core ConPTY, sandbox policy engine, and model loop modules are under active implementation per the [Roadmap](#roadmap).
+All dependencies resolve strictly from public crates.io—100% self-contained after `git clone`.
 
 ```bash
-# 1. Clone and verify the zero-dependency Rust scaffold
+# 1. Clone, test, and build the size-optimized static release binary (<5MB)
 git clone https://github.com/joey-zhou/freehand-box.git
 cd freehand-box
 cargo test
-
-# 2. Build the size-optimized static release binary (<5MB target)
 cargo build --release
-./target/release/freehand-box doctor
 
-# 3. Run a sandboxed session (available once Milestone 1 lands)
-freehand-box run --workspace . --max-cost 2.00 "Fix the failing unit test"
+# 2. Verify native ConPTY/PTY, detected shells, policy, and provider auth
+./target/release/freehand-box doctor --probe-pty
+
+# 3. Dry-run sandbox rules on risky commands
+./target/release/freehand-box policy test "cat ../.env"
+./target/release/freehand-box policy test "Remove-Item -Recurse -Force ./src"
+
+# 4. Execute a single command through the sandbox + approval gate + native PTY
+./target/release/freehand-box exec -- "cargo test --lib"
+
+# 5. Run a sandboxed FreeHand session with hard USD cap
+# Cloud provider (set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY):
+./target/release/freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "Fix the failing unit test"
+
+# Zero-cost local Ollama model:
+./target/release/freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "Summarize this repo"
+
+# Chain an external Fail-Closed security hook in one flag:
+./target/release/freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "Refactor parser"
+```
+
+### Example `.freehand-box.toml` Policy
+
+Place `.freehand-box.toml` in your workspace root (or pass `--policy <file>`). Unknown fields or syntax errors fail closed.
+
+```toml
+max_cost_usd = 1.00
+model = "claude-sonnet-4-5"
+command_timeout_secs = 60
+max_output_bytes = 32768
+max_turns = 40
+approval_mode = "interactive" # or "deny_all" for CI
+extra_secret_patterns = ["vault.json"]
+extra_blocked_commands = ["terraform destroy"]
+
+[provider]
+preset = "anthropic" # openai | anthropic | gemini | openrouter | ollama | lmstudio | openai_compatible
+api_timeout_secs = 120
+max_tokens = 4096
+
+[hook]
+type = "preset"
+name = "shield-onnx-bi" # or "hookwall"
+timeout_ms = 5000
 ```
 
 ### Build Requirements
@@ -96,16 +138,16 @@ freehand-box run --workspace . --max-cost 2.00 "Fix the failing unit test"
 
 ## Roadmap
 
-- [x] **M0 — Repository Scaffold & Architecture**: Zero-dependency `#![forbid(unsafe_code)]` Rust CLI skeleton, `<5MB` release profile, and sandbox/PTY architecture spec.
-- [ ] **M1 — Native ConPTY/PTY + Workspace Sandbox + Hard Budget Breaker**: Cross-platform shell runner (Windows ConPTY & Unix PTY), path allowlist, destructive command red-border approval prompt, and live Context/Cost/Time HUD.
-- [ ] **M2 — FreeHand Loop, Multi-Provider Auth & External Hook SPI**: Full ~200-word FreeHand context loop, OpenAI/Anthropic/Gemini/Ollama adapters, and pluggable `hookwall`/ONNX pre-exec hook integration.
-- [ ] **M3 — Distribution & Audit Replay**: Prebuilt Windows/macOS/Linux GitHub Releases, `cargo install` & `winget` manifests, and deterministic session audit logs.
+- [x] **M0 — Repository Scaffold & Architecture**: `#![forbid(unsafe_code)]` Rust CLI skeleton, `<5MB` release profile, and sandbox/PTY architecture spec.
+- [x] **M1 — Native ConPTY/PTY + Workspace Sandbox + Hard Budget Breaker**: Cross-platform shell runner (Windows ConPTY & Unix PTY), canonical workspace allowlist, red-border `[Y]/[N]/[E]` approval gate, and live Context/Cost/Time HUD with `--max-cost` nano-USD circuit breaker.
+- [x] **M2 — FreeHand Loop, Multi-Provider Clients, Hook SPI & Release CI**: ~200-word FreeHand loop with model-managed context pruning, `ureq` + `rustls` clients (OpenAI/Anthropic/Gemini/OpenRouter/Ollama/LM Studio), one-line `hookwall`/`shield-onnx-bi` presets, and cross-platform GitHub Actions CI/Release workflows.
+- [ ] **M3 — Kernel Isolation & Audit Replay**: Optional Windows Job Object / Linux Landlock enforcement, JSONL session audit replay (`freehand-box replay`), and `winget` / `scoop` / Homebrew package manifests.
 
 ---
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep the release binary lean (`<5MB`), default to `#![forbid(unsafe_code)]` outside minimal audited OS PTY bindings, and preserve zero-Python portability.
+Issues and pull requests are welcome. Please keep the release binary under `<5MB`, maintain `#![forbid(unsafe_code)]` in the root crate, keep all dependencies self-contained on public crates.io, and preserve zero-Python portability.
 
 ## License
 

@@ -2,7 +2,7 @@
 
 # freehand-box
 
-**面向 [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) 的跨平台 `<5MB` 纯 Rust 零依赖安全沙盒运行时**  
+**面向 [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) 的跨平台 `<5MB` 纯 Rust 安全沙盒运行时**  
 *目录白名单隔离 · 高危命令红框审批 · 实时费用硬熔断 · 原生 Windows ConPTY（告别 WSL2）*
 
 [English](./README.md) | [简体中文](./README_CN.md) | [架构设计](./docs/ARCHITECTURE.md)
@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-开发中-yellow.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.1.0%20就绪-brightgreen.svg)](#路线图)
 
 </div>
 
@@ -25,13 +25,13 @@
 
 | 对比维度 | 上游 `microsoft/FreeHand`（Python） | `freehand-box`（Rust 安全沙盒运行时） |
 | :--- | :--- | :--- |
-| **执行安全与沙盒** | 官方 README 明确警示：**无任何沙盒**，模型直接以当前用户权限裸奔执行且不询问 | **默认开启工作区白名单沙盒** + 针对删库/敏感凭据（`.env`/`~/.ssh`）/危险外联的**交互式红框审批闸门** |
-| **成本与预算控制** | 仅被动展示 Token/费用仪表盘 | **实时 TUI 仪表盘 + 美元/Token 硬预算熔断器**，模型陷入死循环烧钱前自动刹车暂停 |
-| **Windows 与分发体验** | 依赖 Python 3.10+ 与 Unix PTY，Windows 需折腾 WSL | **单一 `<5MB` 静态 Rust 二进制**（`<10ms` 冷启动、零 Python、**原生 Windows 10/11 ConPTY 零 WSL2**，同时支持 macOS/Linux） |
-| **外部安全护栏生态** | 独立封闭循环 | **标准 Pre-Exec 安全钩子 SPI**——可选串联 [`hookwall`](https://github.com/joey-zhou/hookwall) 防火墙或纯 CPU ONNX 防注入模型 |
-| **多模型与本地网关** | 核心 API Key 服务商 | 统一支持 OpenAI / Anthropic / Gemini / OpenRouter / **本地 Ollama & LM Studio** 与企业代理网关 |
+| **执行安全与沙盒** | 官方 README 明确警示：**无任何沙盒**，模型直接以当前用户权限裸奔执行且不询问 | **默认开启工作区白名单沙盒**（拦截 `..`、跨盘符与符号链接/Junction 逃逸）+ 针对删库/敏感凭据（`.env`/`~/.ssh`/`~/.aws`/浏览器凭据库）/隐藏 Unicode（`U+E0000`）的**内联红框审批闸门** |
+| **成本与预算控制** | 仅被动展示 Token/费用仪表盘 | **实时紧凑 HUD + `--max-cost` 美元硬预算熔断器**，每次模型请求前强制校验，触顶即停并输出账单与续跑提示 |
+| **Windows 与分发体验** | 依赖 Python 3.10+ 与 Unix PTY，Windows 需折腾 WSL | **单一 `<5MB` 静态 Rust 二进制**（`<10ms` 诊断就绪、零 Python、**原生 Windows 10/11 ConPTY 零 WSL2**，同时支持 macOS/Linux） |
+| **外部安全护栏生态** | 独立封闭循环 | **标准 Pre-Exec 安全钩子 SPI**——支持 `--hook-preset hookwall` 或 `--hook-preset shield-onnx-bi` 一行串联 [`hookwall`](https://github.com/joey-zhou/hookwall) / 本地纯 CPU ONNX 防注入模型，默认 Fail-Closed |
+| **多模型与本地网关** | 核心 API Key 服务商 | 统一支持 OpenAI / Anthropic / Gemini / OpenRouter / **本地 Ollama & LM Studio** 与企业兼容网关（`ureq` + `rustls`，零 `tokio`/OpenSSL） |
 
-> **独立社区项目声明**：`freehand-box` 是受 FreeHand 论文与 [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) 启发的独立社区 Rust 实现（与 Microsoft / Microsoft Research 官方无隶属关系）。本项目保留极简 FreeHand 循环哲学，专注补齐跨平台安全沙盒、费用硬熔断与原生 Windows 支持。
+> **独立社区项目声明**：`freehand-box` 是受 FreeHand 论文与 [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) 启发的独立社区 Rust 实现（与 Microsoft / Microsoft Research 官方无隶属关系）。本项目保留极简 FreeHand 循环哲学，专注补齐跨平台安全沙盒、费用硬熔断与原生 Windows ConPTY 支持。
 
 ---
 
@@ -39,52 +39,94 @@
 
 ```mermaid
 flowchart LR
-    User["开发者终端\n（Windows / macOS / Linux）"] --> Harness["FreeHand 极简主循环\n（约 200 词 Prompt + 模型自管上下文）"]
+    User["开发者终端\n（Windows / macOS / Linux）"] --> Harness["FreeHand 极简主循环\n（约 200 词 Prompt + manage_context 修剪）"]
     Harness --> Meter["实时上下文 / 费用 / 耗时 HUD\n+ 美元硬预算熔断器"]
-    Meter --> Provider["模型适配层\n（OpenAI / Anthropic / Gemini / Ollama）"]
-    Harness -->|待执行命令| Guard["安全沙盒与策略闸门\n（目录白名单 + 敏感路径/高危命令规则）"]
-    Guard -.->|可选 Pre-Exec SPI| ExtHook["外部安全护栏\n（如 hookwall / 本地 ONNX）"]
-    Guard -->|命中高危| Prompt["终端红框交互审批\n（[Y] 单次放行 / [N] 拒绝 / [E] 修改）"]
+    Meter --> Provider["模型适配层\n（OpenAI / Anthropic / Gemini / OpenRouter / Ollama）"]
+    Harness -->|待执行命令| Guard["安全沙盒与策略闸门\n（目录白名单 + 敏感路径/高危命令/隐藏 Unicode）"]
+    Guard -.->|可选 Pre-Exec SPI| ExtHook["外部安全护栏\n（hookwall / shield-onnx-bi，默认 Fail-Closed）"]
+    Guard -->|命中高危| Prompt["终端内联红框审批\n（[Y] 单次放行 / [N] 拒绝 / [E] 修改重检）"]
     Guard -->|校验通过| PTY["原生 PTY 执行引擎\n（Windows ConPTY / Unix PTY）"]
-    PTY -->|截断输出回传| Harness
+    PTY -->|清洗截断输出回传| Harness
 ```
 
-详细目录白名单策略、ConPTY/Unix PTY 抽象、费用熔断状态机与外部钩子协议请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+详细目录白名单策略、ConPTY/Unix PTY 抽象、纳美元费用熔断状态机与外部钩子 JSON 协议请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ---
 
-## 规划特性
+## 核心特性
 
-- **跨平台默认安全沙盒（`--policy`）**
-  - 将文件写入与删除严格限制在指定工作区根目录内；拦截对 `.env`、`~/.ssh`、`~/.aws` 等敏感凭据目录的未授权读取或外传。
-  - 遇到高危破坏命令（`rm -rf`、`git push --force`、`Remove-Item -Recurse -Force`、`curl | sh` 等）即时弹出红色审批确认框，单键放行或拒绝。
+- **跨平台默认安全沙盒（`--policy`、`--workspace`）**
+  - 对命令涉及的全部路径执行内核级规范化，拦截 `..` 穿越、`cd ..`、跨盘符/UNC 路径以及符号链接/NTFS Junction 逃逸（含指向工作区外的未创建文件与损坏符号链接）。
+  - 默认拦截 `.env`/`.env.*`（放行 `.env.example` 示例模板）、`~/.ssh`、`~/.aws`、`~/.kube/config`、私钥证书及浏览器凭据库。
+  - 拦截高危破坏与外泄命令（`rm -rf`、`Remove-Item -Recurse -Force`、`rmdir /s /q`、`git push --force`、`curl | sh`、`irm | iex`、`powershell -EncodedCommand`、`curl -d @...`）与隐藏 Unicode 隐写（`U+E0000..U+E007F`、Bidi 控制符、零宽字符），在当前终端内联弹出红色审批框（`[Y]` 单次放行 / `[N]` 默认拒绝 / `[E]` 编辑后二次重检）。
 - **实时费用与 Token 硬熔断（`--max-cost`）**
-  - 终端底部实时滚动上下文占用百分比、耗时与累计花费，一旦触及单次任务或单轮费用上限立刻硬停，彻底杜绝失控 Agent 烧穿账单。
+  - 内部采用 `u128` 纳美元精确记账，内置 OpenAI、Anthropic、Gemini、OpenRouter 及本地零费用 Ollama/LM Studio 定价表。
+  - 每次模型调用前强制校验剩余额度，超额即停并输出账单汇总与断点续跑提示。
 - **原生 Windows ConPTY + 零 Python 单二进制**
-  - 发布 `<5MB` 静态单文件（支持 Windows x64/ARM64、macOS、Linux），免配 Python 虚拟环境、免装 WSL2，冷启动 `<10ms`。
-- **原汁原味 FreeHand 极简主循环**
-  - 完整保留单 Shell 工具、约 200 词极简系统提示词与模型自管上下文修剪能力，不强加笨重预设流程。
-- **可插拔外部安全钩子 SPI**
-  - 支持在命令执行前通过标准 JSON `stdin`/`stdout` 或本地回环 HTTP 接入 `hookwall` 防火墙或本地纯 CPU ONNX 安全分类器（`shield-onnx-bi`）。
+  - 自动探测 PowerShell 7（`pwsh`）、Windows PowerShell、Git Bash（显式排除 WSL `System32\bash.exe`）、`cmd`、`zsh`、`bash`、`sh`。
+  - 内置单命令超时强杀、ANSI/OSC 控制码清洗与 UTF-8 安全字节截断。
+- **原汁原味 FreeHand 极简主循环（`freehand-box run`）**
+  - 约 200 词极简系统提示词、单一 `shell` 工具与模型自管上下文修剪（`manage_context`），同时支持单次任务与交互式多轮 REPL。
+- **一行串联外部安全钩子 SPI（`--hook-preset`）**
+  - 支持 `--hook-preset hookwall`（JSON `stdin`/`stdout`）与 `--hook-preset shield-onnx-bi`（严格限制 `127.0.0.1` 回环 HTTP），亦可自定义 `--hook-cmd` / `--hook-url`；钩子不可达、超时或响应异常一律 Fail-Closed 拒绝执行。
 
 ---
 
 ## 快速开始
 
-> **说明**：当前仓库处于初始化骨架阶段（`v0.1.0`），所有依赖均来自公开 crates.io，单仓完全自包含、`git clone` 后可直接构建测试。核心 ConPTY、沙盒策略引擎与模型循环正按[路线图](#路线图)逐步落地。
+所有依赖均来自公开 crates.io，单仓完全自包含、`git clone` 后即可直接构建测试。
 
 ```bash
-# 1. 克隆并运行零依赖 Rust 骨架自检
+# 1. 克隆、跑单测并构建体积优化静态二进制（<5MB）
 git clone https://github.com/joey-zhou/freehand-box.git
 cd freehand-box
 cargo test
-
-# 2. 构建体积优化静态可执行文件（目标 <5MB）
 cargo build --release
-./target/release/freehand-box doctor
 
-# 3. 启动带沙盒与费用上限的会话（Milestone 1 完成后可用）
-freehand-box run --workspace . --max-cost 2.00 "修复失败的单元测试"
+# 2. 诊断原生 ConPTY/PTY、本机 Shell、策略与模型鉴权状态
+./target/release/freehand-box doctor --probe-pty
+
+# 3. 对危险命令做沙盒干跑验证
+./target/release/freehand-box policy test "cat ../.env"
+./target/release/freehand-box policy test "Remove-Item -Recurse -Force ./src"
+
+# 4. 通过沙盒 + 红框审批 + 原生 PTY 直接执行单条命令
+./target/release/freehand-box exec -- "cargo test --lib"
+
+# 5. 启动带工作区沙盒与美元硬熔断的 FreeHand 会话
+# 云端模型（设置 ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY）：
+./target/release/freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "修复失败的单元测试"
+
+# 零费用本地 Ollama 模型：
+./target/release/freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "总结这个仓库的结构"
+
+# 一行串联本地 Fail-Closed 安全护栏：
+./target/release/freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "重构解析器"
+```
+
+### `.freehand-box.toml` 策略示例
+
+放在工作区根目录（或通过 `--policy <file>` 指定）；语法损坏或拼错字段名均 Fail-Closed 拒绝启动。
+
+```toml
+max_cost_usd = 1.00
+model = "claude-sonnet-4-5"
+command_timeout_secs = 60
+max_output_bytes = 32768
+max_turns = 40
+approval_mode = "interactive" # CI 环境可设为 "deny_all"
+extra_secret_patterns = ["vault.json"]
+extra_blocked_commands = ["terraform destroy"]
+
+[provider]
+preset = "anthropic" # openai | anthropic | gemini | openrouter | ollama | lmstudio | openai_compatible
+api_timeout_secs = 120
+max_tokens = 4096
+
+[hook]
+type = "preset"
+name = "shield-onnx-bi" # 或 "hookwall"
+timeout_ms = 5000
 ```
 
 ### 构建要求
@@ -96,16 +138,16 @@ freehand-box run --workspace . --max-cost 2.00 "修复失败的单元测试"
 
 ## 路线图
 
-- [x] **M0 — 仓库骨架与架构规范**：零依赖 `#![forbid(unsafe_code)]` Rust CLI 占位、`<5MB` 发布优化配置与安全沙盒/PTY 架构设计。
-- [ ] **M1 — 原生 ConPTY/PTY + 工作区沙盒 + 费用硬熔断**：跨平台终端执行层、目录白名单、高危命令红框审批交互与实时上下文/费用/耗时 HUD。
-- [ ] **M2 — FreeHand 极简循环、多模型适配与外部 Hook SPI**：完整 200 词上下文自管循环、OpenAI/Anthropic/Gemini/Ollama 接入及 `hookwall`/ONNX 联动。
-- [ ] **M3 — 跨平台分发与审计回放**：Windows/macOS/Linux 预编译 Release、`cargo install` 与 `winget` 包发布、结构化会话审计回放。
+- [x] **M0 — 仓库骨架与架构规范**：`#![forbid(unsafe_code)]` Rust CLI 骨架、`<5MB` 发布优化配置与安全沙盒/PTY 架构设计。
+- [x] **M1 — 原生 ConPTY/PTY + 工作区沙盒 + 费用硬熔断**：跨平台原生 PTY 执行层、目录白名单与符号链接拦截、红框 `[Y]/[N]/[E]` 审批闸门、纳美元硬熔断与实时 HUD。
+- [x] **M2 — FreeHand 极简循环、多模型适配、Hook SPI 与发布流水线**：约 200 词主循环与 `manage_context` 上下文修剪、`ureq` + `rustls` 多服务商适配、一行 `hookwall`/`shield-onnx-bi` 预设及 GitHub Actions 跨平台 CI/Release。
+- [ ] **M3 — 内核级加固与审计回放**：Windows Job Object / Linux Landlock 加固模式、JSONL 会话审计回放（`freehand-box replay`）及 `winget` / `scoop` / Homebrew 包清单。
 
 ---
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request。请保持发布二进制精简（`<5MB`）、除受审的最小系统 PTY 封装外默认维持零 `unsafe`、并坚守零 Python 跨平台可移植性。
+欢迎提交 Issue 与 Pull Request。请保持发布二进制精简（`<5MB`）、根 crate 维持 `#![forbid(unsafe_code)]`、所有依赖完全来自公开 crates.io，并坚守零 Python 跨平台可移植性。
 
 ## 开源许可
 

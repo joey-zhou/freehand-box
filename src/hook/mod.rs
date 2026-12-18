@@ -140,37 +140,42 @@ pub trait PreExecHook: Send + Sync {
 
 /// 根据配置构建外部钩子实例。
 pub fn build_hook(cfg: &HookConfig) -> Result<Option<Box<dyn PreExecHook>>, HookError> {
-    match cfg {
+    let resolved = cfg
+        .clone()
+        .resolve()
+        .map_err(|err| HookError::InvalidConfig(err.to_string()))?;
+    match resolved {
         HookConfig::None => Ok(None),
         HookConfig::Subprocess {
             program,
             args,
             timeout_ms,
         } => {
-            if program.trim().is_empty() || *timeout_ms == 0 {
+            if program.trim().is_empty() || timeout_ms == 0 {
                 return Err(HookError::InvalidConfig(
                     "subprocess hook requires non-empty program and timeout_ms > 0".to_string(),
                 ));
             }
             Ok(Some(Box::new(SubprocessHook::new(
-                program.clone(),
-                args.clone(),
-                Duration::from_millis(*timeout_ms),
+                program,
+                args,
+                Duration::from_millis(timeout_ms),
             ))))
         }
         HookConfig::LoopbackHttp { url, timeout_ms } => {
-            if *timeout_ms == 0 {
+            if timeout_ms == 0 {
                 return Err(HookError::InvalidConfig(
                     "loopback HTTP hook requires timeout_ms > 0".to_string(),
                 ));
             }
-            let endpoint = parse_loopback_http_url(url)
+            let endpoint = parse_loopback_http_url(&url)
                 .map_err(|err| HookError::InvalidConfig(err.to_string()))?;
             Ok(Some(Box::new(LoopbackHttpHook::new(
                 endpoint,
-                Duration::from_millis(*timeout_ms),
+                Duration::from_millis(timeout_ms),
             ))))
         }
+        HookConfig::Preset { .. } => unreachable!("resolved above"),
     }
 }
 
@@ -607,6 +612,43 @@ mod tests {
         ));
     }
 
+    fn drain_http_request(sock: &mut TcpStream) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 2048];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            if let Some(total) = expected_total {
+                if data.len() >= total {
+                    break;
+                }
+            }
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let body_start = pos + 4;
+                            let header_str = String::from_utf8_lossy(&data[..pos]);
+                            let content_len = header_str
+                                .lines()
+                                .skip(1)
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(body_start + content_len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn loopback_http_hook_handles_json_chunked_errors_and_timeouts() {
         // 1. 正常 JSON 响应
@@ -614,14 +656,15 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 2048];
-            let _ = sock.read(&mut req_buf);
+            drain_http_request(&mut sock);
             let body = r#"{"decision":"deny","reason":"blocked by shield-onnx-bi","score":0.98}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             sock.write_all(resp.as_bytes()).unwrap();
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
         });
 
         let hook = LoopbackHttpHook::new(
@@ -643,8 +686,7 @@ mod tests {
         let server = thread::spawn(move || {
             for idx in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
-                let mut req_buf = [0u8; 2048];
-                let _ = sock.read(&mut req_buf);
+                drain_http_request(&mut sock);
                 if idx == 0 {
                     let chunk = r#"{"decision":"allow"}"#;
                     let resp = format!(
@@ -658,6 +700,8 @@ mod tests {
                     )
                     .unwrap();
                 }
+                let _ = sock.flush();
+                let _ = sock.shutdown(std::net::Shutdown::Write);
             }
         });
 

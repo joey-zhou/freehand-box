@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify <5MB binary size and doctor smoke check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/release/freehand-box.exe"
+          $size = (Get-Item $bin).Length
+          Write-Host ("Release binary size: {0:N0} bytes ({1:N2} MB)" -f $size, ($size / 1MB))
+          if ($size -ge 5242880) { throw "Release binary exceeded 5MB budget: $size bytes" }
+          & $bin doctor
+
+      - name: Verify <5MB binary size and doctor smoke check (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bin="target/release/freehand-box"
+          size=$(wc -c < "$bin")
+          echo "Release binary size: ${size} bytes"
+          if [ "$size" -ge 5242880 ]; then
+            echo "Release binary exceeded 5MB budget: ${size} bytes" >&2
+            exit 1
+          fi
+          "$bin" doctor

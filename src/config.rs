@@ -12,6 +12,83 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_API_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_MAX_TURNS: usize = 40;
+pub const DEFAULT_MAX_RESPONSE_TOKENS: u32 = 4096;
+
+/// 支持的模型服务商预设（覆盖主流云厂商、聚合网关与本地 Ollama / LM Studio）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    Ollama,
+    LmStudio,
+    OpenAiCompatible,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Ok(Self::OpenAi),
+            "anthropic" | "claude" => Ok(Self::Anthropic),
+            "gemini" | "google" => Ok(Self::Gemini),
+            "openrouter" => Ok(Self::OpenRouter),
+            "ollama" => Ok(Self::Ollama),
+            "lmstudio" | "lm-studio" | "lm_studio" => Ok(Self::LmStudio),
+            "openai-compatible" | "openai_compatible" | "custom" => Ok(Self::OpenAiCompatible),
+            other => Err(ConfigError::InvalidValue {
+                field: "provider",
+                detail: format!(
+                    "unsupported provider `{other}` (expected openai, anthropic, gemini, openrouter, ollama, lmstudio, or custom)"
+                ),
+            }),
+        }
+    }
+
+    /// 根据模型名前缀自动推断默认服务商。
+    pub fn infer_from_model(model: &str) -> Self {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.starts_with("ollama/") || lower.starts_with("ollama:") {
+            Self::Ollama
+        } else if lower.starts_with("lmstudio/") || lower.starts_with("lm-studio/") {
+            Self::LmStudio
+        } else if lower.starts_with("openrouter/") || lower.contains('/') {
+            Self::OpenRouter
+        } else if lower.starts_with("claude") {
+            Self::Anthropic
+        } else if lower.starts_with("gemini") {
+            Self::Gemini
+        } else {
+            Self::OpenAi
+        }
+    }
+}
+
+/// 策略文件中的 `[provider]` 配置段（API Key 仅通过环境变量名引用，绝不明文落盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderFileConfig {
+    pub preset: Option<ProviderKind>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_timeout_secs: Option<u64>,
+    pub max_tokens: Option<u32>,
+}
 
 /// 交互审批策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -44,6 +121,49 @@ pub enum HookConfig {
         #[serde(default = "default_hook_timeout_ms")]
         timeout_ms: u64,
     },
+    /// 一行预设串联常见外部护栏（`hookwall` 或 `shield-onnx-bi`）。
+    Preset {
+        name: String,
+        #[serde(default = "default_hook_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+impl HookConfig {
+    /// 将预设名展开为具体子进程或回环 HTTP 钩子配置。
+    pub fn from_preset(name: &str, timeout_ms: u64) -> Result<Self, ConfigError> {
+        if timeout_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "hook.timeout_ms",
+                detail: "must be > 0".to_string(),
+            });
+        }
+        match name.trim().to_ascii_lowercase().as_str() {
+            "hookwall" => Ok(Self::Subprocess {
+                program: "hookwall".to_string(),
+                args: vec!["inspect".to_string(), "--json".to_string()],
+                timeout_ms,
+            }),
+            "shield-onnx-bi" | "shield_onnx_bi" | "shield-onnx" => Ok(Self::LoopbackHttp {
+                url: "http://127.0.0.1:8787/inspect".to_string(),
+                timeout_ms,
+            }),
+            other => Err(ConfigError::InvalidValue {
+                field: "hook.preset",
+                detail: format!(
+                    "unknown hook preset `{other}` (expected `hookwall` or `shield-onnx-bi`)"
+                ),
+            }),
+        }
+    }
+
+    /// 若当前为 `Preset` 变体则规范化展开为实际执行配置。
+    pub fn resolve(self) -> Result<Self, ConfigError> {
+        match self {
+            Self::Preset { name, timeout_ms } => Self::from_preset(&name, timeout_ms),
+            other => Ok(other),
+        }
+    }
 }
 
 fn default_hook_timeout_ms() -> u64 {
@@ -63,11 +183,13 @@ pub struct PolicyFile {
     pub shell: Option<String>,
     pub command_timeout_secs: Option<u64>,
     pub max_output_bytes: Option<usize>,
+    pub max_turns: Option<usize>,
     pub approval_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub extra_secret_patterns: Vec<String>,
     #[serde(default)]
     pub extra_blocked_commands: Vec<String>,
+    pub provider: Option<ProviderFileConfig>,
     pub hook: Option<HookConfig>,
 }
 
@@ -78,6 +200,12 @@ pub struct RuntimeConfig {
     pub extra_read_roots: Vec<PathBuf>,
     pub max_cost_usd: Option<f64>,
     pub model: String,
+    pub provider: ProviderKind,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_timeout: Duration,
+    pub max_response_tokens: u32,
+    pub max_turns: usize,
     pub context_window: Option<usize>,
     pub shell: Option<String>,
     pub command_timeout: Duration,
@@ -96,6 +224,12 @@ pub struct ConfigOverrides {
     pub policy_path: Option<PathBuf>,
     pub max_cost_usd: Option<f64>,
     pub model: Option<String>,
+    pub provider: Option<ProviderKind>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_timeout_secs: Option<u64>,
+    pub max_response_tokens: Option<u32>,
+    pub max_turns: Option<usize>,
     pub context_window: Option<usize>,
     pub shell: Option<String>,
     pub command_timeout_secs: Option<u64>,
@@ -203,7 +337,11 @@ impl RuntimeConfig {
             }
         }
 
-        let hook = overrides.hook.or(policy_file.hook).unwrap_or_default();
+        let hook = overrides
+            .hook
+            .or(policy_file.hook)
+            .unwrap_or_default()
+            .resolve()?;
         validate_hook_config(&hook)?;
 
         let model = overrides
@@ -217,11 +355,74 @@ impl RuntimeConfig {
             });
         }
 
+        let provider_file = policy_file.provider.unwrap_or_default();
+        let base_url = overrides.base_url.or(provider_file.base_url);
+        if let Some(ref url) = base_url {
+            validate_provider_base_url(url)?;
+        }
+
+        let provider = overrides
+            .provider
+            .or(provider_file.preset)
+            .unwrap_or_else(|| {
+                if base_url.is_some() {
+                    ProviderKind::OpenAiCompatible
+                } else {
+                    ProviderKind::infer_from_model(&model)
+                }
+            });
+
+        if provider == ProviderKind::OpenAiCompatible && base_url.is_none() {
+            return Err(ConfigError::InvalidValue {
+                field: "provider.base_url",
+                detail: "custom `openai_compatible` provider requires `--base-url`".to_string(),
+            });
+        }
+
+        let api_timeout_secs = overrides
+            .api_timeout_secs
+            .or(provider_file.api_timeout_secs)
+            .unwrap_or(DEFAULT_API_TIMEOUT_SECS);
+        if api_timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "provider.api_timeout_secs",
+                detail: "must be >= 1 second".to_string(),
+            });
+        }
+
+        let max_response_tokens = overrides
+            .max_response_tokens
+            .or(provider_file.max_tokens)
+            .unwrap_or(DEFAULT_MAX_RESPONSE_TOKENS);
+        if max_response_tokens == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "provider.max_tokens",
+                detail: "must be > 0".to_string(),
+            });
+        }
+
+        let max_turns = overrides
+            .max_turns
+            .or(policy_file.max_turns)
+            .unwrap_or(DEFAULT_MAX_TURNS);
+        if max_turns == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "max_turns",
+                detail: "must be >= 1".to_string(),
+            });
+        }
+
         Ok(Self {
             workspace,
             extra_read_roots,
             max_cost_usd,
             model,
+            provider,
+            base_url,
+            api_key_env: overrides.api_key_env.or(provider_file.api_key_env),
+            api_timeout: Duration::from_secs(api_timeout_secs),
+            max_response_tokens,
+            max_turns,
             context_window,
             shell: overrides.shell.or(policy_file.shell),
             command_timeout: Duration::from_secs(timeout_secs),
@@ -253,19 +454,31 @@ impl RuntimeConfig {
             HookConfig::LoopbackHttp { url, timeout_ms } => {
                 format!("loopback-http `{url}` (timeout {timeout_ms}ms, fail-closed)")
             }
+            HookConfig::Preset { name, timeout_ms } => {
+                format!("preset `{name}` (timeout {timeout_ms}ms, fail-closed)")
+            }
         };
         let policy_src = self
             .policy_source
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "built-in defaults".to_string());
+        let provider_desc = match &self.base_url {
+            Some(url) => format!("{} ({url})", self.provider.as_str()),
+            None => self.provider.as_str().to_string(),
+        };
 
         vec![
             format!("Workspace Root : {}", self.workspace.display()),
             format!("Policy Source  : {policy_src}"),
             format!("Approval Mode  : {:?}", self.approval_mode),
             format!("Budget Cap     : {cap}"),
-            format!("Model          : {}", self.model),
+            format!("Provider/Model : {provider_desc} / {}", self.model),
+            format!(
+                "Loop Limits    : max {} turns, API timeout {}s",
+                self.max_turns,
+                self.api_timeout.as_secs()
+            ),
             format!("Cmd Timeout    : {}s", self.command_timeout.as_secs()),
             format!("Output Limit   : {} bytes", self.max_output_bytes),
             format!("External Hook  : {hook_desc}"),
@@ -370,7 +583,29 @@ pub fn validate_hook_config(hook: &HookConfig) -> Result<(), ConfigError> {
             }
             parse_loopback_http_url(url).map(|_| ())
         }
+        HookConfig::Preset { name, timeout_ms } => {
+            HookConfig::from_preset(name, *timeout_ms).map(|_| ())
+        }
     }
+}
+
+fn validate_provider_base_url(url: &str) -> Result<(), ConfigError> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| ConfigError::InvalidValue {
+            field: "provider.base_url",
+            detail: format!("base URL must start with `http://` or `https://`, got `{trimmed}`"),
+        })?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err(ConfigError::InvalidValue {
+            field: "provider.base_url",
+            detail: format!("invalid host in base URL `{trimmed}`"),
+        });
+    }
+    Ok(())
 }
 
 /// 解析并校验本机回环 HTTP URL，拒绝任何外网地址。
