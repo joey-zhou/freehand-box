@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
+use crate::isolation::{resolve_trampoline_exe, OsSandboxMode};
+
 use self::sanitize::{strip_ansi_and_control, truncate_utf8_bytes};
 
 const DEFAULT_PTY_COLS: u16 = 120;
@@ -55,37 +57,89 @@ pub struct ShellSpec {
 }
 
 impl ShellSpec {
-    /// 组装跨平台单命令执行参数。
-    pub fn build_command(&self, command: &str, cwd: &Path) -> CommandBuilder {
-        let mut cmd = CommandBuilder::new(&self.path);
+    /// 返回各 Shell 的非交互单命令调用参数列表。
+    pub fn command_args(&self, command: &str) -> Vec<String> {
         match self.kind {
-            ShellKind::Pwsh | ShellKind::PowerShell => {
-                cmd.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    command,
-                ]);
-            }
-            ShellKind::Cmd => {
-                cmd.args(["/D", "/S", "/C", command]);
-            }
+            ShellKind::Pwsh | ShellKind::PowerShell => vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                command.to_string(),
+            ],
+            ShellKind::Cmd => vec![
+                "/D".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                command.to_string(),
+            ],
             ShellKind::GitBash | ShellKind::Zsh | ShellKind::Bash | ShellKind::Sh => {
-                cmd.args(["-c", command]);
+                vec!["-c".to_string(), command.to_string()]
             }
             ShellKind::Custom(_) => {
                 #[cfg(windows)]
-                cmd.args(["/C", command]);
+                {
+                    vec!["/C".to_string(), command.to_string()]
+                }
                 #[cfg(not(windows))]
-                cmd.args(["-c", command]);
+                {
+                    vec!["-c".to_string(), command.to_string()]
+                }
             }
         }
-        let clean_cwd = strip_verbatim_cwd(cwd);
+    }
+
+    /// 组装跨平台单命令执行参数（可选经由 `freehand-box __isolate-exec` 施加 OS 内核沙盒）。
+    pub fn build_command(&self, request: &ExecRequest) -> Result<(CommandBuilder, bool), PtyError> {
+        let clean_cwd = strip_verbatim_cwd(&request.cwd);
+        let shell_args = self.command_args(&request.command);
+
+        let (mut cmd, os_isolated) = if request.os_sandbox != OsSandboxMode::Off {
+            if let Some(trampoline) = resolve_trampoline_exe() {
+                let ws = request
+                    .workspace_root
+                    .as_deref()
+                    .map(strip_verbatim_cwd)
+                    .unwrap_or_else(|| clean_cwd.clone());
+                let mut cb = CommandBuilder::new(&trampoline);
+                cb.args([
+                    "__isolate-exec",
+                    "--mode",
+                    request.os_sandbox.as_str(),
+                    "--workspace",
+                ]);
+                cb.arg(ws.as_os_str());
+                for ro in &request.extra_read_roots {
+                    cb.arg("--read-root");
+                    cb.arg(strip_verbatim_cwd(ro).as_os_str());
+                }
+                cb.arg("--");
+                cb.arg(self.path.as_os_str());
+                cb.args(&shell_args);
+                (cb, true)
+            } else if request.os_sandbox == OsSandboxMode::Strict {
+                return Err(PtyError::Spawn(
+                    "strict OS sandbox requires `freehand-box` executable trampoline (fail-closed)"
+                        .to_string(),
+                ));
+            } else {
+                let mut cb = CommandBuilder::new(&self.path);
+                cb.args(&shell_args);
+                (cb, false)
+            }
+        } else {
+            let mut cb = CommandBuilder::new(&self.path);
+            cb.args(&shell_args);
+            (cb, false)
+        };
+
         cmd.cwd(clean_cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("NO_COLOR", "1");
-        cmd
+        for (k, v) in &request.env_overrides {
+            cmd.env(k, v);
+        }
+        Ok((cmd, os_isolated))
     }
 }
 
@@ -104,6 +158,9 @@ fn strip_verbatim_cwd(cwd: &Path) -> PathBuf {
 pub struct ExecRequest {
     pub command: String,
     pub cwd: PathBuf,
+    pub workspace_root: Option<PathBuf>,
+    pub extra_read_roots: Vec<PathBuf>,
+    pub os_sandbox: OsSandboxMode,
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub cols: u16,
@@ -121,12 +178,27 @@ impl ExecRequest {
         Self {
             command: command.into(),
             cwd,
+            workspace_root: None,
+            extra_read_roots: Vec::new(),
+            os_sandbox: OsSandboxMode::Off,
             timeout,
             max_output_bytes,
             cols: DEFAULT_PTY_COLS,
             rows: DEFAULT_PTY_ROWS,
             env_overrides: Vec::new(),
         }
+    }
+
+    pub fn with_os_sandbox(
+        mut self,
+        mode: OsSandboxMode,
+        workspace_root: PathBuf,
+        extra_read_roots: Vec<PathBuf>,
+    ) -> Self {
+        self.os_sandbox = mode;
+        self.workspace_root = Some(workspace_root);
+        self.extra_read_roots = extra_read_roots;
+        self
     }
 }
 
@@ -136,6 +208,7 @@ pub struct ExecResult {
     pub output: String,
     pub truncated: bool,
     pub timed_out: bool,
+    pub os_isolated: bool,
     pub duration: Duration,
     pub shell: String,
 }
@@ -220,10 +293,7 @@ impl ShellRunner for NativePtyRunner {
             let _ = writer.flush();
         }
 
-        let mut cmd = self.shell.build_command(&request.command, &request.cwd);
-        for (k, v) in &request.env_overrides {
-            cmd.env(k, v);
-        }
+        let (cmd, os_isolated) = self.shell.build_command(request)?;
 
         let mut child = pair
             .slave
@@ -312,6 +382,7 @@ impl ShellRunner for NativePtyRunner {
             output,
             truncated,
             timed_out,
+            os_isolated,
             duration: start.elapsed(),
             shell: self.shell.kind.label().to_string(),
         })

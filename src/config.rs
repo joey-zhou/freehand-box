@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::isolation::OsSandboxMode;
+
 pub const DEFAULT_POLICY_FILE: &str = ".freehand-box.toml";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -145,7 +147,7 @@ impl HookConfig {
                 timeout_ms,
             }),
             "shield-onnx-bi" | "shield_onnx_bi" | "shield-onnx" => Ok(Self::LoopbackHttp {
-                url: "http://127.0.0.1:8787/inspect".to_string(),
+                url: "http://127.0.0.1:18090/scan".to_string(),
                 timeout_ms,
             }),
             other => Err(ConfigError::InvalidValue {
@@ -185,6 +187,9 @@ pub struct PolicyFile {
     pub max_output_bytes: Option<usize>,
     pub max_turns: Option<usize>,
     pub approval_mode: Option<ApprovalMode>,
+    pub os_sandbox: Option<OsSandboxMode>,
+    pub audit_enabled: Option<bool>,
+    pub audit_log_path: Option<PathBuf>,
     #[serde(default)]
     pub extra_secret_patterns: Vec<String>,
     #[serde(default)]
@@ -211,6 +216,9 @@ pub struct RuntimeConfig {
     pub command_timeout: Duration,
     pub max_output_bytes: usize,
     pub approval_mode: ApprovalMode,
+    pub os_sandbox: OsSandboxMode,
+    pub audit_enabled: bool,
+    pub audit_log_path: Option<PathBuf>,
     pub extra_secret_patterns: Vec<String>,
     pub extra_blocked_commands: Vec<String>,
     pub hook: HookConfig,
@@ -235,6 +243,9 @@ pub struct ConfigOverrides {
     pub command_timeout_secs: Option<u64>,
     pub max_output_bytes: Option<usize>,
     pub approval_mode: Option<ApprovalMode>,
+    pub os_sandbox: Option<OsSandboxMode>,
+    pub audit_enabled: Option<bool>,
+    pub audit_log_path: Option<PathBuf>,
     pub hook: Option<HookConfig>,
 }
 
@@ -431,6 +442,15 @@ impl RuntimeConfig {
                 .approval_mode
                 .or(policy_file.approval_mode)
                 .unwrap_or_default(),
+            os_sandbox: overrides
+                .os_sandbox
+                .or(policy_file.os_sandbox)
+                .unwrap_or_default(),
+            audit_enabled: overrides
+                .audit_enabled
+                .or(policy_file.audit_enabled)
+                .unwrap_or(true),
+            audit_log_path: overrides.audit_log_path.or(policy_file.audit_log_path),
             extra_secret_patterns: policy_file.extra_secret_patterns,
             extra_blocked_commands: policy_file.extra_blocked_commands,
             hook,
@@ -472,6 +492,21 @@ impl RuntimeConfig {
             format!("Workspace Root : {}", self.workspace.display()),
             format!("Policy Source  : {policy_src}"),
             format!("Approval Mode  : {:?}", self.approval_mode),
+            format!(
+                "OS Kernel Guard: {} ({})",
+                self.os_sandbox,
+                crate::isolation::os_sandbox_backend_name()
+            ),
+            format!(
+                "Audit Trail    : {}",
+                if !self.audit_enabled {
+                    "disabled".to_string()
+                } else if let Some(ref p) = self.audit_log_path {
+                    format!("JSONL `{}`", p.display())
+                } else {
+                    "JSONL `.freehand-box/sessions/<id>.jsonl`".to_string()
+                }
+            ),
             format!("Budget Cap     : {cap}"),
             format!("Provider/Model : {provider_desc} / {}", self.model),
             format!(

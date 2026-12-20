@@ -1,15 +1,16 @@
 [package]
 name = "freehand-box"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 authors = ["JoeyZhou"]
 license = "Apache-2.0"
-description = "Cross-platform <5MB zero-dependency Rust sandboxed runtime for Microsoft FreeHand: native Windows ConPTY & Unix PTY, workspace allowlist & destructive command approval gates, live token/cost hard circuit breaker, and external security hook SPI"
+description = "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand: native Windows ConPTY & Unix PTY, workspace allowlist & OS kernel isolation (Job Object / Landlock), hard USD circuit breaker, JSONL audit replay, and external security hook SPI"
 repository = "https://github.com/joey-zhou/freehand-box"
 readme = "README.md"
 keywords = ["freehand", "agent-harness", "sandbox", "windows", "cli"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["docs/assets/*", ".github/*", "packaging/*", "bucket/*"]
 
 [lib]
 name = "freehand_box"
@@ -25,6 +26,12 @@ portable-pty = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = ">=3.1, <3.3", default-features = false, features = ["rustls", "gzip"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
 
 [profile.release]
 lto = true

@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::audit::{preview_output, AuditEvent, AuditWriter};
+use crate::isolation::OsSandboxMode;
 use crate::meter::{BudgetExceeded, BudgetMeter};
 use crate::provider::{
     estimate_request_tokens, ChatRequest, Message, MessageRole, ModelProvider, ProviderError,
@@ -133,6 +135,8 @@ impl std::error::Error for HarnessError {}
 #[derive(Debug, Clone)]
 pub struct HarnessOptions {
     pub workspace: PathBuf,
+    pub extra_read_roots: Vec<PathBuf>,
+    pub os_sandbox: OsSandboxMode,
     pub command_timeout: Duration,
     pub max_output_bytes: usize,
     pub max_response_tokens: u32,
@@ -178,7 +182,7 @@ impl FreeHandSession {
         &self.messages
     }
 
-    /// 针对用户输入执行完整「预算预检 -> 模型调用 -> 沙盒审批 -> 原生 PTY 执行 -> HUD 刷新」循环。
+    /// 针对用户输入执行完整「预算预检 -> 模型调用 -> 沙盒审批 -> 原生 PTY 执行 -> HUD 刷新 -> JSONL 审计」循环。
     #[allow(clippy::too_many_arguments)]
     pub fn run_prompt<W: Write>(
         &mut self,
@@ -189,6 +193,7 @@ impl FreeHandSession {
         meter: &mut BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
+        mut audit: Option<&mut AuditWriter>,
     ) -> Result<RunOutcome, HarnessError> {
         self.messages.push(Message::user(user_prompt));
 
@@ -204,9 +209,17 @@ impl FreeHandSession {
 
             // 1. 不可绕过的请求前硬预算熔断门禁
             let est_input_tokens = estimate_request_tokens(&req);
-            meter
-                .check_before_request(est_input_tokens, 0)
-                .map_err(HarnessError::BudgetExceeded)?;
+            if let Err(exceeded) = meter.check_before_request(est_input_tokens, 0) {
+                if let Some(w) = audit.as_deref_mut() {
+                    let _ = w.record(AuditEvent::BudgetHalted {
+                        phase: exceeded.phase.to_string(),
+                        spent_usd: exceeded.spent_usd,
+                        max_cost_usd: exceeded.max_cost_usd,
+                        estimated_next_usd: exceeded.estimated_next_usd,
+                    });
+                }
+                return Err(HarnessError::BudgetExceeded(exceeded));
+            }
 
             // 2. 调用前沿或本地模型
             let resp = provider.complete(&req).map_err(HarnessError::Provider)?;
@@ -223,7 +236,21 @@ impl FreeHandSession {
                 est_input_tokens as usize
             };
 
+            let before_spent = meter.spent_usd();
             let turn_budget_res = meter.record_turn(resp.usage, active_ctx);
+            let turn_cost = (meter.spent_usd() - before_spent).max(0.0);
+            if let Some(w) = audit.as_deref_mut() {
+                let _ = w.record(AuditEvent::ModelTurn {
+                    turn: meter.turns(),
+                    input_tokens: resp.usage.input_tokens,
+                    cached_input_tokens: resp.usage.cached_input_tokens,
+                    output_tokens: resp.usage.output_tokens,
+                    turn_cost_usd: turn_cost,
+                    total_cost_usd: meter.spent_usd(),
+                    context_tokens: active_ctx,
+                    stop_reason: resp.stop_reason.clone(),
+                });
+            }
             let _ = writeln!(hud_out, "{}", meter.render_hud(self.opts.use_color));
             let _ = hud_out.flush();
 
@@ -248,6 +275,14 @@ impl FreeHandSession {
 
             // 若模型仍要求继续调用工具但本轮已触及预算上限，立即熔断，不再执行工具或续轮。
             if let Err(exceeded) = turn_budget_res {
+                if let Some(w) = audit.as_deref_mut() {
+                    let _ = w.record(AuditEvent::BudgetHalted {
+                        phase: exceeded.phase.to_string(),
+                        spent_usd: exceeded.spent_usd,
+                        max_cost_usd: exceeded.max_cost_usd,
+                        estimated_next_usd: exceeded.estimated_next_usd,
+                    });
+                }
                 return Err(HarnessError::BudgetExceeded(exceeded));
             }
 
@@ -257,8 +292,15 @@ impl FreeHandSession {
                 .push(Message::assistant(resp.text, calls.clone()));
 
             for call in calls {
-                let output =
-                    self.dispatch_tool_call(&call, sandbox, runner, meter, gate, hud_out)?;
+                let output = self.dispatch_tool_call(
+                    &call,
+                    sandbox,
+                    runner,
+                    meter,
+                    gate,
+                    hud_out,
+                    audit.as_deref_mut(),
+                )?;
                 self.messages
                     .push(Message::tool_result(call.id, call.name, output));
             }
@@ -275,6 +317,7 @@ impl FreeHandSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_tool_call<W: Write>(
         &mut self,
         call: &ToolCall,
@@ -283,16 +326,18 @@ impl FreeHandSession {
         meter: &BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
+        audit: Option<&mut AuditWriter>,
     ) -> Result<String, HarnessError> {
         match call.name.as_str() {
-            "shell" => self.execute_shell_tool(call, sandbox, runner, meter, gate, hud_out),
-            "manage_context" => Ok(self.execute_context_tool(call)),
+            "shell" => self.execute_shell_tool(call, sandbox, runner, meter, gate, hud_out, audit),
+            "manage_context" => Ok(self.execute_context_tool(call, audit)),
             other => Ok(format!(
                 "[TOOL ERROR] unknown tool `{other}`. Available tools: `shell`, `manage_context`."
             )),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_shell_tool<W: Write>(
         &mut self,
         call: &ToolCall,
@@ -301,6 +346,7 @@ impl FreeHandSession {
         meter: &BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
+        mut audit: Option<&mut AuditWriter>,
     ) -> Result<String, HarnessError> {
         let parsed: Value = match serde_json::from_str(&call.arguments_json) {
             Ok(v) => v,
@@ -326,11 +372,25 @@ impl FreeHandSession {
         match sandbox.authorize(command, &self.opts.workspace, gate) {
             AuthorizationOutcome::Denied(report) => {
                 self.sandbox_denials += 1;
-                let reasons: Vec<String> = report
+                let audit_findings: Vec<String> = report
                     .findings
                     .iter()
-                    .map(|f| format!("- [{}] {}", f.rule_id, f.message))
+                    .map(|f| format!("[{}] {}", f.rule_id, f.message))
                     .collect();
+                let reasons: Vec<String> = audit_findings
+                    .iter()
+                    .map(|item| format!("- {item}"))
+                    .collect();
+                if let Some(w) = audit.as_deref_mut() {
+                    let _ = w.record(AuditEvent::SandboxDecision {
+                        command: command.to_string(),
+                        outcome: "denied".to_string(),
+                        approved_command: None,
+                        required_approval: true,
+                        hard_deny: report.hard_deny,
+                        findings: audit_findings,
+                    });
+                }
                 Ok(format!(
                     "[SANDBOX DENIED: {}]\nCommand was NOT executed.\nReasons:\n{}\nDo not attempt to bypass sandbox rules; adjust your plan safely inside the workspace.",
                     report.banner_summary(),
@@ -339,16 +399,44 @@ impl FreeHandSession {
             }
             AuthorizationOutcome::Approved {
                 command: approved_cmd,
-                ..
+                required_approval,
             } => {
+                if let Some(w) = audit.as_deref_mut() {
+                    let _ = w.record(AuditEvent::SandboxDecision {
+                        command: command.to_string(),
+                        outcome: "approved".to_string(),
+                        approved_command: Some(approved_cmd.clone()),
+                        required_approval,
+                        hard_deny: false,
+                        findings: Vec::new(),
+                    });
+                }
+
                 let req = ExecRequest::new(
-                    approved_cmd,
+                    approved_cmd.clone(),
                     self.opts.workspace.clone(),
                     self.opts.command_timeout,
                     self.opts.max_output_bytes,
+                )
+                .with_os_sandbox(
+                    self.opts.os_sandbox,
+                    self.opts.workspace.clone(),
+                    self.opts.extra_read_roots.clone(),
                 );
                 let result = runner.run(&req).map_err(HarnessError::Pty)?;
                 self.tool_executions += 1;
+
+                if let Some(w) = audit {
+                    let _ = w.record(AuditEvent::ShellExec {
+                        command: approved_cmd,
+                        exit_code: result.exit_code,
+                        duration_ms: result.duration.as_millis() as u64,
+                        timed_out: result.timed_out,
+                        truncated: result.truncated,
+                        os_isolated: result.os_isolated,
+                        output_preview: preview_output(&result.output),
+                    });
+                }
 
                 let mut text = format!(
                     "exit_code: {}\nduration_ms: {}\ntimed_out: {}\ntruncated: {}\noutput:\n{}",
@@ -376,7 +464,7 @@ impl FreeHandSession {
     }
 
     /// 模型自管上下文修剪（保留严格的 `assistant(tool_calls)` <-> `tool_result` 配对不变量）。
-    fn execute_context_tool(&mut self, call: &ToolCall) -> String {
+    fn execute_context_tool(&mut self, call: &ToolCall, audit: Option<&mut AuditWriter>) -> String {
         let parsed: Value = match serde_json::from_str(&call.arguments_json) {
             Ok(v) => v,
             Err(err) => {
@@ -394,7 +482,7 @@ impl FreeHandSession {
             .map(|n| (n as usize).max(1))
             .unwrap_or(DEFAULT_KEEP_RECENT_TOOL_OUTPUTS);
 
-        match action {
+        let reply = match action {
             "prune_outputs" => {
                 let (pruned_count, saved_bytes) = self.prune_old_tool_outputs(keep_recent);
                 self.context_prunes += 1;
@@ -416,7 +504,15 @@ impl FreeHandSession {
             other => format!(
                 "[TOOL ERROR] unknown manage_context action `{other}` (expected `prune_outputs` or `compact`)."
             ),
+        };
+
+        if let Some(w) = audit {
+            let _ = w.record(AuditEvent::ContextManaged {
+                action: action.to_string(),
+                detail: reply.clone(),
+            });
         }
+        reply
     }
 
     fn prune_old_tool_outputs(&mut self, keep_recent: usize) -> (usize, usize) {
@@ -576,6 +672,7 @@ mod tests {
                 output: format!("ran: {} ({})", request.command, "x".repeat(260)),
                 truncated: false,
                 timed_out: false,
+                os_isolated: false,
                 duration: Duration::from_millis(5),
                 shell: "pwsh".to_string(),
             })
@@ -671,6 +768,8 @@ mod tests {
 
         let opts = HarnessOptions {
             workspace: ws.0.clone(),
+            extra_read_roots: Vec::new(),
+            os_sandbox: OsSandboxMode::Off,
             command_timeout: Duration::from_secs(10),
             max_output_bytes: 4096,
             max_response_tokens: 512,
@@ -689,6 +788,8 @@ mod tests {
         let mut gate_buf = Vec::new();
         let mut gate = DenyAllGate::new(&mut gate_buf, false);
         let mut hud_buf = Vec::new();
+        let mut audit = AuditWriter::create_in_workspace(&ws.0).unwrap();
+        let audit_path = audit.path().to_path_buf();
 
         let outcome = session
             .run_prompt(
@@ -699,6 +800,7 @@ mod tests {
                 &mut meter,
                 &mut gate,
                 &mut hud_buf,
+                Some(&mut audit),
             )
             .unwrap();
 
@@ -712,6 +814,8 @@ mod tests {
             .messages()
             .iter()
             .any(|m| m.role == MessageRole::Tool && m.content.starts_with("[pruned tool output:")));
+        let recorded = crate::audit::load_audit_records(&audit_path).unwrap();
+        assert!(recorded.len() >= 6, "expected full JSONL audit trace");
     }
 
     #[test]
@@ -747,6 +851,8 @@ mod tests {
 
         let opts = HarnessOptions {
             workspace: ws.0.clone(),
+            extra_read_roots: Vec::new(),
+            os_sandbox: OsSandboxMode::Off,
             command_timeout: Duration::from_secs(10),
             max_output_bytes: 4096,
             max_response_tokens: 512,
@@ -768,6 +874,7 @@ mod tests {
                 &mut meter,
                 &mut gate,
                 &mut hud_out,
+                None,
             )
             .unwrap_err();
         assert!(matches!(err, HarnessError::BudgetExceeded(_)));
@@ -816,6 +923,7 @@ mod tests {
                 &mut meter2,
                 &mut edit_gate,
                 &mut hud_out2,
+                None,
             )
             .unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Completed);

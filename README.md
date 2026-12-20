@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-v0.1.0%20Ready-brightgreen.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.2.0%20Ready-brightgreen.svg)](#roadmap)
 
 <br/>
 
@@ -72,7 +72,10 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 - **Faithful FreeHand Minimalist Loop (`freehand-box run`)**
   - ~200-word system prompt, single `shell` tool, and model-managed context pruning/compaction (`manage_context`) in both single-shot and interactive REPL modes.
 - **One-Line External Security Hook SPI (`--hook-preset`)**
-  - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1` HTTP), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
+  - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1:18090/scan` HTTP paired with [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
+- **OS Kernel Isolation & Offline JSONL Audit Replay (`--os-sandbox`, `replay`)**
+  - Optional OS-level kernel hardening (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup) and **Linux Landlock LSM** (kernel-enforced workspace RW / system RO confinement), while keeping `#![forbid(unsafe_code)]` across the entire crate.
+  - Every `run` session records structured JSONL events under `.freehand-box/sessions/<id>.jsonl` (or `--audit-log <path>`), inspectable offline via `freehand-box replay list` and `freehand-box replay --only-blocked`.
 
 ---
 
@@ -80,32 +83,48 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 
 All dependencies resolve strictly from public crates.io—100% self-contained after `git clone`.
 
+### Install
+
 ```bash
-# 1. Clone, test, and build the size-optimized static release binary (<5MB)
+# Windows via Scoop
+scoop install https://raw.githubusercontent.com/joey-zhou/freehand-box/main/bucket/freehand-box.json
+
+# Prebuilt static archives (Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64 + SHA256SUMS.txt)
+# https://github.com/joey-zhou/freehand-box/releases/latest
+# Winget & Homebrew manifests are included under packaging/winget/ and packaging/homebrew/
+
+# Or build from source (Rust 1.82+)
 git clone https://github.com/joey-zhou/freehand-box.git
 cd freehand-box
-cargo test
 cargo build --release
+```
 
-# 2. Verify native ConPTY/PTY, detected shells, policy, and provider auth
-./target/release/freehand-box doctor --probe-pty
+### Usage
 
-# 3. Dry-run sandbox rules on risky commands
-./target/release/freehand-box policy test "cat ../.env"
-./target/release/freehand-box policy test "Remove-Item -Recurse -Force ./src"
+```bash
+# 1. Verify native ConPTY/PTY, OS kernel sandbox, detected shells, policy & provider auth
+freehand-box doctor --probe-pty
 
-# 4. Execute a single command through the sandbox + approval gate + native PTY
-./target/release/freehand-box exec -- "cargo test --lib"
+# 2. Dry-run sandbox rules on risky commands
+freehand-box policy test "cat ../.env"
+freehand-box policy test "Remove-Item -Recurse -Force ./src"
 
-# 5. Run a sandboxed FreeHand session with hard USD cap
-# Cloud provider (set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY):
-./target/release/freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "Fix the failing unit test"
+# 3. Execute a command through sandbox + approval gate + OS kernel isolation + native PTY
+freehand-box exec --os-sandbox strict -- "cargo test --lib"
+
+# 4. Run a sandboxed FreeHand session with hard USD cap & automatic JSONL audit trail
+freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "Fix the failing unit test"
 
 # Zero-cost local Ollama model:
-./target/release/freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "Summarize this repo"
+freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "Summarize this repo"
 
 # Chain an external Fail-Closed security hook in one flag:
-./target/release/freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "Refactor parser"
+freehand-box run --workspace . --max-cost 0.50 --hook-preset hookwall "Refactor parser"
+freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "Refactor parser"
+
+# 5. Replay recorded JSONL session audit trails offline
+freehand-box replay list
+freehand-box replay --only-blocked
 ```
 
 ### Example `.freehand-box.toml` Policy
@@ -145,7 +164,17 @@ timeout_ms = 5000
 - [x] **M0 — Repository Scaffold & Architecture**: `#![forbid(unsafe_code)]` Rust CLI skeleton, `<5MB` release profile, and sandbox/PTY architecture spec.
 - [x] **M1 — Native ConPTY/PTY + Workspace Sandbox + Hard Budget Breaker**: Cross-platform shell runner (Windows ConPTY & Unix PTY), canonical workspace allowlist, red-border `[Y]/[N]/[E]` approval gate, and live Context/Cost/Time HUD with `--max-cost` nano-USD circuit breaker.
 - [x] **M2 — FreeHand Loop, Multi-Provider Clients, Hook SPI & Release CI**: ~200-word FreeHand loop with model-managed context pruning, `ureq` + `rustls` clients (OpenAI/Anthropic/Gemini/OpenRouter/Ollama/LM Studio), one-line `hookwall`/`shield-onnx-bi` presets, and cross-platform GitHub Actions CI/Release workflows.
-- [ ] **M3 — Kernel Isolation & Audit Replay**: Optional Windows Job Object / Linux Landlock enforcement, JSONL session audit replay (`freehand-box replay`), and `winget` / `scoop` / Homebrew package manifests.
+- [x] **M3 — Kernel Isolation, Audit Replay & Package Manifests**: Windows Job Object (`KILL_ON_JOB_CLOSE`) and Linux Landlock LSM kernel hardening (`--os-sandbox`), structured JSONL session audit trails with offline `freehand-box replay`, and `winget` / `scoop` / Homebrew packaging manifests.
+
+---
+
+## Ecosystem: Rust AI Agent Security Suite
+
+| Project | Focus | Shared Philosophy |
+| :--- | :--- | :--- |
+| **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **Sandboxed FreeHand Runtime** (Native Windows ConPTY, workspace jail, Job Object / Landlock, `--max-cost` hard breaker, JSONL replay) | `<5MB` `#![forbid(unsafe_code)]` Rust binary + Fail-Closed SPI |
+| **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **Desktop AI Coding Agent Firewall** (Claude Code / Cursor / Codex / OpenCode; `<1ms` `U+E0000` decode, ChainDrop, Slopsquatting) | Chainable in one flag via `--hook-preset hookwall` |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android AI Agent Guardrail** (`scrcpy` 60fps WebCodecs HUD, MCP UI tree, Protected App Vault) | Shared loopback [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (`127.0.0.1:18090/scan`) contract |
 
 ---
 

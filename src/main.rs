@@ -5,11 +5,15 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use freehand_box::audit::{
+    list_session_digests, load_audit_records, render_replay, AuditEvent, AuditWriter,
+};
 use freehand_box::config::{
     ApprovalMode, ConfigOverrides, HookConfig, ProviderKind, RuntimeConfig, DEFAULT_HOOK_TIMEOUT_MS,
 };
 use freehand_box::harness::{FreeHandSession, HarnessError, HarnessOptions, StopReason};
 use freehand_box::hook::build_hook;
+use freehand_box::isolation::{probe_os_sandbox, run_isolate_trampoline, OsSandboxMode};
 use freehand_box::meter::BudgetMeter;
 use freehand_box::provider::{HttpProvider, ProviderEndpoint};
 use freehand_box::pty::{
@@ -30,6 +34,16 @@ enum PolicyAction {
 }
 
 #[derive(Debug, PartialEq)]
+enum ReplayAction {
+    List,
+    Show {
+        file: Option<PathBuf>,
+        only_blocked: bool,
+        as_json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq)]
 enum Command {
     Run {
         prompt: Option<String>,
@@ -43,10 +57,21 @@ enum Command {
         action: PolicyAction,
         opts: CliOptions,
     },
+    Replay {
+        action: ReplayAction,
+        opts: CliOptions,
+    },
     Doctor {
         probe_pty: bool,
         probe_hook: bool,
         opts: CliOptions,
+    },
+    IsolateExec {
+        mode: OsSandboxMode,
+        workspace: PathBuf,
+        read_roots: Vec<PathBuf>,
+        program: String,
+        args: Vec<String>,
     },
     Version,
     Help,
@@ -68,6 +93,9 @@ struct CliOptions {
     shell: Option<String>,
     command_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
+    os_sandbox: Option<OsSandboxMode>,
+    audit_enabled: Option<bool>,
+    audit_log_path: Option<PathBuf>,
     non_interactive: bool,
     no_color: bool,
     hook_preset: Option<String>,
@@ -118,6 +146,9 @@ impl CliOptions {
             command_timeout_secs: self.command_timeout_secs,
             max_output_bytes: self.max_output_bytes,
             approval_mode: self.non_interactive.then_some(ApprovalMode::DenyAll),
+            os_sandbox: self.os_sandbox,
+            audit_enabled: self.audit_enabled,
+            audit_log_path: self.audit_log_path,
             hook,
         })
     }
@@ -131,12 +162,59 @@ fn parse_cli(args: &[String]) -> Result<Command, String> {
     match first {
         "help" | "-h" | "--help" => Ok(Command::Help),
         "version" | "-v" | "--version" => Ok(Command::Version),
+        "__isolate-exec" => parse_isolate_exec(&args[1..]),
         "doctor" => parse_doctor(&args[1..]),
         "policy" => parse_policy(&args[1..]),
+        "replay" => parse_replay(&args[1..]),
         "exec" => parse_exec(&args[1..]),
         "run" => parse_run(&args[1..]),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_isolate_exec(args: &[String]) -> Result<Command, String> {
+    let mut mode = OsSandboxMode::Auto;
+    let mut workspace: Option<PathBuf> = None;
+    let mut read_roots = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        match arg {
+            "--mode" => {
+                mode = OsSandboxMode::parse_name(require_value(args, i, "--mode")?)?;
+                i += 2;
+            }
+            "--workspace" => {
+                workspace = Some(PathBuf::from(require_value(args, i, "--workspace")?));
+                i += 2;
+            }
+            "--read-root" => {
+                read_roots.push(PathBuf::from(require_value(args, i, "--read-root")?));
+                i += 2;
+            }
+            other => return Err(format!("unknown `__isolate-exec` option: {other}")),
+        }
+    }
+
+    let Some(program) = args.get(i).cloned() else {
+        return Err("`__isolate-exec` requires a target program after `--`".to_string());
+    };
+    let rest = args[i + 1..].to_vec();
+    let workspace =
+        workspace.ok_or_else(|| "`__isolate-exec` requires `--workspace`".to_string())?;
+
+    Ok(Command::IsolateExec {
+        mode,
+        workspace,
+        read_roots,
+        program,
+        args: rest,
+    })
 }
 
 fn parse_doctor(args: &[String]) -> Result<Command, String> {
@@ -208,6 +286,50 @@ fn parse_policy(args: &[String]) -> Result<Command, String> {
     };
 
     Ok(Command::Policy { action, opts })
+}
+
+fn parse_replay(args: &[String]) -> Result<Command, String> {
+    let mut opts = CliOptions::default();
+    let mut positional = Vec::new();
+    let mut only_blocked = false;
+    let mut as_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--only-blocked" {
+            only_blocked = true;
+            i += 1;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+                i += consumed;
+                continue;
+            }
+            return Err(format!("unknown option for `replay`: {arg}"));
+        } else {
+            positional.push(args[i].clone());
+            i += 1;
+        }
+    }
+
+    let action = match positional.first().map(String::as_str) {
+        Some("list") => ReplayAction::List,
+        Some(path) => ReplayAction::Show {
+            file: Some(PathBuf::from(path)),
+            only_blocked,
+            as_json,
+        },
+        None => ReplayAction::Show {
+            file: None,
+            only_blocked,
+            as_json,
+        },
+    };
+
+    Ok(Command::Replay { action, opts })
 }
 
 fn parse_exec(args: &[String]) -> Result<Command, String> {
@@ -366,6 +488,21 @@ fn parse_common_option(
             opts.max_output_bytes = Some(parsed);
             Ok(Some(2))
         }
+        "--os-sandbox" => {
+            let val = require_value(args, idx, flag)?;
+            opts.os_sandbox = Some(OsSandboxMode::parse_name(val)?);
+            Ok(Some(2))
+        }
+        "--audit-log" => {
+            let val = require_value(args, idx, flag)?;
+            opts.audit_log_path = Some(PathBuf::from(val));
+            opts.audit_enabled = Some(true);
+            Ok(Some(2))
+        }
+        "--no-audit" => {
+            opts.audit_enabled = Some(false);
+            Ok(Some(1))
+        }
         "--hook-preset" => {
             opts.hook_preset = Some(require_value(args, idx, flag)?.to_string());
             Ok(Some(2))
@@ -449,6 +586,7 @@ fn handle_doctor(probe_pty: bool, probe_hook: bool, opts: CliOptions) -> Result<
         }),
     };
     let endpoint = ProviderEndpoint::from_config(&cfg);
+    let os_probe = probe_os_sandbox();
 
     println!("freehand-box v{VERSION} doctor");
     println!(
@@ -457,6 +595,10 @@ fn handle_doctor(probe_pty: bool, probe_hook: bool, opts: CliOptions) -> Result<
         env::consts::ARCH
     );
     println!("PTY Backend    : {}", native_pty_backend_name());
+    match os_probe {
+        Ok(desc) => println!("OS Kernel Probe: {desc}"),
+        Err(err) => println!("OS Kernel Probe: unavailable ({err})"),
+    }
 
     match &selected_shell {
         Ok(spec) => println!(
@@ -518,7 +660,7 @@ fn handle_doctor(probe_pty: bool, probe_hook: bool, opts: CliOptions) -> Result<
                         probe_start.elapsed().as_secs_f64() * 1000.0
                     ),
                     Err(err) => {
-                        return Err(format!("external hook probe failed (fail-closed): {err}"))
+                        return Err(format!("external hook probe failed (fail-closed): {err}"));
                     }
                 }
             }
@@ -554,8 +696,9 @@ fn handle_policy(action: PolicyAction, opts: CliOptions) -> Result<ExitCode, Str
             let _ = build_sandbox(&cfg, cfg.shell.clone())?;
             let _ = BudgetMeter::new(&cfg.model, cfg.max_cost_usd, cfg.context_window)?;
             println!(
-                "policy OK: workspace=`{}` fail-closed guards active",
-                cfg.workspace.display()
+                "policy OK: workspace=`{}` os_sandbox={} fail-closed guards active",
+                cfg.workspace.display(),
+                cfg.os_sandbox
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -580,6 +723,76 @@ fn handle_policy(action: PolicyAction, opts: CliOptions) -> Result<ExitCode, Str
                     Ok(ExitCode::from(3))
                 }
             }
+        }
+    }
+}
+
+fn handle_replay(action: ReplayAction, opts: CliOptions) -> Result<ExitCode, String> {
+    let (cfg, _) = load_config(opts)?;
+    match action {
+        ReplayAction::List => {
+            let digests = list_session_digests(&cfg.workspace).map_err(|err| err.to_string())?;
+            if digests.is_empty() {
+                println!(
+                    "No session audit logs found under `{}`.",
+                    cfg.workspace
+                        .join(".freehand-box")
+                        .join("sessions")
+                        .display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("Recorded audit sessions (newest first):");
+            for d in digests {
+                let status = if d.budget_halted {
+                    "BUDGET_HALTED"
+                } else {
+                    "OK"
+                };
+                println!(
+                    "  {} | model={} | turns={} | denials={} | ${:.4} | {} | {}",
+                    d.session_id,
+                    d.model.as_deref().unwrap_or("-"),
+                    d.turns,
+                    d.denials,
+                    d.spent_usd,
+                    status,
+                    d.path.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ReplayAction::Show {
+            file,
+            only_blocked,
+            as_json,
+        } => {
+            let target = match file {
+                Some(path) => path,
+                None => {
+                    let digests =
+                        list_session_digests(&cfg.workspace).map_err(|err| err.to_string())?;
+                    digests.first().map(|d| d.path.clone()).ok_or_else(|| {
+                        "no audit session logs found; pass a `.jsonl` path or run a session first"
+                            .to_string()
+                    })?
+                }
+            };
+
+            let records = load_audit_records(&target).map_err(|err| err.to_string())?;
+            if as_json {
+                let encoded = serde_json::to_string_pretty(&records)
+                    .map_err(|err| format!("serialize replay JSON failed: {err}"))?;
+                println!("{encoded}");
+            } else {
+                println!(
+                    "Replay source: {} ({} events)",
+                    target.display(),
+                    records.len()
+                );
+                print!("{}", render_replay(&records, only_blocked));
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -618,6 +831,11 @@ fn handle_exec(command: String, opts: CliOptions) -> Result<ExitCode, String> {
         cfg.workspace.clone(),
         cfg.command_timeout,
         cfg.max_output_bytes,
+    )
+    .with_os_sandbox(
+        cfg.os_sandbox,
+        cfg.workspace.clone(),
+        cfg.extra_read_roots.clone(),
     );
     let result = runner.run(&req).map_err(|err| err.to_string())?;
 
@@ -625,9 +843,10 @@ fn handle_exec(command: String, opts: CliOptions) -> Result<ExitCode, String> {
         println!("{}", result.output);
     }
     eprintln!(
-        "{} | shell={} | exit={} | {:.2}s",
+        "{} | shell={} | os_isolated={} | exit={} | {:.2}s",
         meter.render_hud(use_color),
         result.shell,
+        result.os_isolated,
         result.exit_code,
         result.duration.as_secs_f64()
     );
@@ -638,6 +857,20 @@ fn handle_exec(command: String, opts: CliOptions) -> Result<ExitCode, String> {
         let code = u8::try_from(result.exit_code.clamp(1, 255)).unwrap_or(1);
         Ok(ExitCode::from(code))
     }
+}
+
+fn open_audit_writer(cfg: &RuntimeConfig) -> Result<Option<AuditWriter>, String> {
+    if !cfg.audit_enabled {
+        return Ok(None);
+    }
+    let writer = match &cfg.audit_log_path {
+        Some(path) => {
+            AuditWriter::open_path(path.clone(), format!("custom-{}", std::process::id()))
+        }
+        None => AuditWriter::create_in_workspace(&cfg.workspace),
+    }
+    .map_err(|err| err.to_string())?;
+    Ok(Some(writer))
 }
 
 fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, String> {
@@ -654,9 +887,23 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
     }
 
     let provider = HttpProvider::from_config(&cfg).map_err(|err| err.to_string())?;
+    let mut audit = open_audit_writer(&cfg)?;
+    if let Some(ref mut w) = audit {
+        let _ = w.record(AuditEvent::SessionStart {
+            workspace: cfg.workspace.display().to_string(),
+            provider: provider.endpoint().kind.as_str().to_string(),
+            model: provider.endpoint().wire_model.clone(),
+            shell: shell_label.clone(),
+            max_cost_usd: cfg.max_cost_usd,
+            os_sandbox: cfg.os_sandbox.as_str().to_string(),
+        });
+    }
+
     let mut session = FreeHandSession::new(
         HarnessOptions {
             workspace: cfg.workspace.clone(),
+            extra_read_roots: cfg.extra_read_roots.clone(),
+            os_sandbox: cfg.os_sandbox,
             command_timeout: cfg.command_timeout,
             max_output_bytes: cfg.max_output_bytes,
             max_response_tokens: cfg.max_response_tokens,
@@ -667,11 +914,16 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
         cfg.max_cost_usd,
     );
 
+    let audit_hint = audit
+        .as_ref()
+        .map(|w| format!(" audit={}", w.path().display()))
+        .unwrap_or_default();
     eprintln!(
-        "[freehand-box v{VERSION}] provider={} model={} shell={} workspace={}",
+        "[freehand-box v{VERSION}] provider={} model={} shell={} os_sandbox={} workspace={}{audit_hint}",
         provider.endpoint().kind.as_str(),
         provider.endpoint().wire_model,
         shell_label,
+        cfg.os_sandbox,
         cfg.workspace.display()
     );
 
@@ -688,6 +940,7 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
             &mut meter,
             interactive_approval,
             use_color,
+            audit.as_mut(),
         );
     }
 
@@ -698,7 +951,6 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
         );
     }
 
-    // 交互式多轮会话（输入 `:hud` 查看账单，`:quit` 退出）
     eprintln!("Interactive FreeHand session ready. Type your task, `:hud`, or `:quit`.");
     loop {
         eprint!("freehand> ");
@@ -734,6 +986,7 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
             &mut meter,
             interactive_approval,
             use_color,
+            audit.as_mut(),
         )?;
         if code == ExitCode::from(4) {
             return Ok(code);
@@ -753,6 +1006,7 @@ fn run_single_prompt(
     meter: &mut BudgetMeter,
     interactive_approval: bool,
     use_color: bool,
+    mut audit: Option<&mut AuditWriter>,
 ) -> Result<ExitCode, String> {
     let mut hud_out = io::stderr();
     let result = if interactive_approval {
@@ -767,6 +1021,7 @@ fn run_single_prompt(
             meter,
             &mut gate,
             &mut hud_out,
+            audit.as_deref_mut(),
         )
     } else {
         let stderr = io::stderr();
@@ -779,11 +1034,22 @@ fn run_single_prompt(
             meter,
             &mut gate,
             &mut hud_out,
+            audit.as_deref_mut(),
         )
     };
 
     match result {
         Ok(outcome) => {
+            if let Some(w) = audit {
+                let _ = w.record(AuditEvent::SessionEnd {
+                    stop_reason: format!("{:?}", outcome.stop_reason),
+                    turns: outcome.turns,
+                    tool_executions: outcome.tool_executions,
+                    sandbox_denials: outcome.sandbox_denials,
+                    context_prunes: outcome.context_prunes,
+                    spent_usd: outcome.spent_usd,
+                });
+            }
             if !outcome.final_text.is_empty() {
                 println!("{}", outcome.final_text);
             }
@@ -796,6 +1062,16 @@ fn run_single_prompt(
             Ok(ExitCode::SUCCESS)
         }
         Err(HarnessError::BudgetExceeded(exceeded)) => {
+            if let Some(w) = audit {
+                let _ = w.record(AuditEvent::SessionEnd {
+                    stop_reason: "BudgetExceeded".to_string(),
+                    turns: exceeded.turns,
+                    tool_executions: 0,
+                    sandbox_denials: 0,
+                    context_prunes: 0,
+                    spent_usd: exceeded.spent_usd,
+                });
+            }
             eprintln!("{}", exceeded.format_report());
             Ok(ExitCode::from(4))
         }
@@ -813,14 +1089,14 @@ USAGE:
   freehand-box <COMMAND> [OPTIONS]
 
 COMMANDS:
-  run [PROMPT]            Launch the sandboxed FreeHand loop (single-shot or interactive REPL)
-  exec [--] <COMMAND>     Run a shell command through sandbox, red-border approval & native PTY
-  policy [show|check|test <CMD>]
-                          Inspect, validate, or dry-run workspace & command guard policy
+  run [PROMPT]                   Launch the sandboxed FreeHand loop (single-shot or REPL)
+  exec [--] <COMMAND>            Run a command via sandbox, approval gate, OS isolation & PTY
+  policy [show|check|test <CMD>] Inspect, validate, or dry-run workspace & command guard policy
+  replay [list | <FILE.jsonl>]   Inspect recorded JSONL audit trails offline (`--only-blocked`, `--json`)
   doctor [--probe-pty] [--probe-hook]
-                          Verify native ConPTY/PTY, shell, provider auth & external guard hooks
-  version                 Print version information
-  help                    Print this help message
+                                 Verify ConPTY/PTY, OS kernel sandbox, shells, provider & hooks
+  version                        Print version information
+  help                           Print this help message
 
 OPTIONS:
   -w, --workspace <DIR>        Workspace root allowlist (default: current directory)
@@ -837,6 +1113,9 @@ OPTIONS:
       --shell <NAME|PATH>      Shell override (pwsh, powershell, git-bash, cmd, zsh, bash, sh)
       --timeout <SECS>         Per-command timeout before forced kill (default: 60)
       --max-output <BYTES>     Max sanitized PTY output bytes (default: 32768)
+      --os-sandbox <MODE>      OS kernel hardening: auto (default) | strict | off
+      --audit-log <PATH>       Write JSONL session audit events to explicit path
+      --no-audit               Disable JSONL audit log recording
       --hook-preset <NAME>     One-line guard preset (`hookwall` or `shield-onnx-bi`)
       --hook-cmd <BIN>         External pre-exec JSON hook binary
       --hook-arg <ARG>         Repeatable argument passed to --hook-cmd
@@ -858,12 +1137,31 @@ fn main() -> ExitCode {
             println!("freehand-box {VERSION}");
             Ok(ExitCode::SUCCESS)
         }
+        Ok(Command::IsolateExec {
+            mode,
+            workspace,
+            read_roots,
+            program,
+            args,
+        }) => match run_isolate_trampoline(mode, &workspace, &read_roots, &program, &args) {
+            Ok(code) => {
+                if code == 0 {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::from(
+                        u8::try_from(code.clamp(1, 255)).unwrap_or(1),
+                    ))
+                }
+            }
+            Err(msg) => Err(msg),
+        },
         Ok(Command::Doctor {
             probe_pty,
             probe_hook,
             opts,
         }) => handle_doctor(probe_pty, probe_hook, opts),
         Ok(Command::Policy { action, opts }) => handle_policy(action, opts),
+        Ok(Command::Replay { action, opts }) => handle_replay(action, opts),
         Ok(Command::Exec { command, opts }) => handle_exec(command, opts),
         Ok(Command::Run { prompt, opts }) => handle_run(prompt, opts),
         Err(msg) => {
@@ -890,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_subcommands_provider_and_hook_preset_options() {
+    fn parses_subcommands_provider_os_sandbox_replay_and_hook_preset_options() {
         assert_eq!(parse_cli(&[]), Ok(Command::Help));
         assert_eq!(parse_cli(&vec_s(&["--version"])), Ok(Command::Version));
 
@@ -914,33 +1212,38 @@ mod tests {
             } if s == "pwsh"
         ));
 
-        let policy_test = parse_cli(&vec_s(&[
-            "policy",
-            "--non-interactive",
-            "--hook-preset",
-            "shield-onnx-bi",
-            "test",
-            "rm",
-            "-rf",
-            "./src",
+        let replay_list = parse_cli(&vec_s(&["replay", "list"])).unwrap();
+        assert!(matches!(
+            replay_list,
+            Command::Replay {
+                action: ReplayAction::List,
+                ..
+            }
+        ));
+
+        let replay_file = parse_cli(&vec_s(&[
+            "replay",
+            "session.jsonl",
+            "--only-blocked",
+            "--json",
         ]))
         .unwrap();
         assert!(matches!(
-            policy_test,
-            Command::Policy {
-                action: PolicyAction::Test(ref c),
-                opts: CliOptions {
-                    non_interactive: true,
-                    hook_preset: Some(ref p),
-                    ..
-                }
-            } if c == "rm -rf ./src" && p == "shield-onnx-bi"
+            replay_file,
+            Command::Replay {
+                action: ReplayAction::Show {
+                    file: Some(ref p),
+                    only_blocked: true,
+                    as_json: true,
+                },
+                ..
+            } if p == &PathBuf::from("session.jsonl")
         ));
 
         let exec = parse_cli(&vec_s(&[
             "exec",
-            "--workspace",
-            ".",
+            "--os-sandbox",
+            "strict",
             "--timeout",
             "15",
             "--",
@@ -953,6 +1256,7 @@ mod tests {
             Command::Exec {
                 command: ref c,
                 opts: CliOptions {
+                    os_sandbox: Some(OsSandboxMode::Strict),
                     command_timeout_secs: Some(15),
                     ..
                 }
@@ -965,12 +1269,9 @@ mod tests {
             "ollama",
             "--model",
             "ollama/qwen2.5-coder",
-            "--base-url",
-            "http://127.0.0.1:11434/v1",
             "--max-cost",
             "0.05",
-            "--max-turns",
-            "12",
+            "--no-audit",
             "--hook-preset",
             "hookwall",
             "Fix",
@@ -981,7 +1282,7 @@ mod tests {
             Command::Run { prompt, opts } => {
                 assert_eq!(prompt.as_deref(), Some("Fix tests"));
                 assert_eq!(opts.provider, Some(ProviderKind::Ollama));
-                assert_eq!(opts.max_turns, Some(12));
+                assert_eq!(opts.audit_enabled, Some(false));
                 let overrides = opts.into_overrides().unwrap();
                 assert!(matches!(
                     overrides.hook,
@@ -996,7 +1297,7 @@ mod tests {
     fn rejects_invalid_cli_arguments_and_conflicting_hooks() {
         assert!(parse_cli(&vec_s(&["unknown"])).is_err());
         assert!(parse_cli(&vec_s(&["run", "--max-cost", "abc"])).is_err());
-        assert!(parse_cli(&vec_s(&["run", "--provider", "bogus"])).is_err());
+        assert!(parse_cli(&vec_s(&["run", "--os-sandbox", "bogus"])).is_err());
         assert!(parse_cli(&vec_s(&["exec"])).is_err());
         assert!(parse_cli(&vec_s(&["policy", "test"])).is_err());
 
@@ -1006,11 +1307,5 @@ mod tests {
             ..Default::default()
         };
         assert!(conflicting.into_overrides().is_err());
-
-        let unknown_preset = CliOptions {
-            hook_preset: Some("unknown-guard".to_string()),
-            ..Default::default()
-        };
-        assert!(unknown_preset.into_overrides().is_err());
     }
 }

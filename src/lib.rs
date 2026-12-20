@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod config;
 pub mod harness;
 pub mod hook;
+pub mod isolation;
 pub mod meter;
 pub mod provider;
 pub mod pty;

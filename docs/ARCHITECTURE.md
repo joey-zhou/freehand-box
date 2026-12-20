@@ -21,6 +21,8 @@ Key architectural principles:
 | **External Hook SPI** | `src/hook/` | Standard JSON pre-exec contract (`stdin`/`stdout` subprocess or strictly loopback `127.0.0.1`/`[::1]` HTTP) with one-flag presets for `hookwall` and `shield-onnx-bi`, Fail-Closed on timeout, non-2xx, or malformed JSON |
 | **Budget & Context Meter** | `src/meter/` | Exact integer nano-USD accounting per provider pricing table (including cached input tokens and zero-cost `ollama/*` local models), compact live HUD, unbypassable pre-request and post-turn `--max-cost` hard circuit breaker |
 | **Native PTY Runner** | `src/pty/` | Cross-platform shell execution (Windows ConPTY + Unix PTY), per-command timeout watchdog, ANSI/OSC sanitization, and UTF-8 safe output truncation |
+| **OS Kernel Isolation** | `src/isolation/` | Self-reexec trampoline (`__isolate-exec`) applying Windows Job Object (`KILL_ON_JOB_CLOSE` via `win32job`) and Linux Landlock LSM (`workspace` RW / system RO via `landlock`) without adding any `unsafe` to the root crate |
+| **JSONL Audit & Replay** | `src/audit/` | Append-only JSONL session trace writer (`.freehand-box/sessions/<id>.jsonl`) and offline timeline/blocked-event replay (`freehand-box replay`) |
 | **Model Provider Layer** | `src/provider/` | Blocking `ureq` + `rustls` adapters for OpenAI Chat Completions, Anthropic Messages, Gemini `generateContent`, OpenRouter, local Ollama / LM Studio, and custom OpenAI-compatible gateways |
 | **FreeHand Loop** | `src/harness/` | Faithful ~200-word FreeHand runtime prompt, single `shell` tool, and model-managed context pruning/compaction (`manage_context`) preserving strict tool-call/result pairing across providers |
 

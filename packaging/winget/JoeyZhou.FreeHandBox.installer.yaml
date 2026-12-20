@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: JoeyZhou.FreeHandBox
+PackageVersion: 0.1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: freehand-box.exe
+    PortableCommandAlias: freehand-box
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/joey-zhou/freehand-box/releases/download/v0.1.0/freehand-box-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 4FE69D85D2C27371158A1CB5DFBC49FD826240F64FAE736F15DB4EA1F60A1F65
+  - Architecture: arm64
+    InstallerUrl: https://github.com/joey-zhou/freehand-box/releases/download/v0.1.0/freehand-box-v0.1.0-aarch64-pc-windows-msvc.zip
+    InstallerSha256: AF27B3FF88C93676830FE2220EA60573D2685FF41B7B7C3008AE79F27A2BDD60
+ManifestType: installer
+ManifestVersion: 1.6.0
