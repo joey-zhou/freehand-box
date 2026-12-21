@@ -217,11 +217,14 @@ impl PreExecHook for SubprocessHook {
             .map_err(|err| HookError::SpawnFailed(format!("{}: {err}", self.program)))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            // 写完立即关闭 stdin，确保对端读到 EOF 后返回裁决。
+            // 写完立即关闭 stdin，确保对端读到 EOF 后返回裁决；
+            // 若子进程未读完 stdin 即已快速写完裁决退出（BrokenPipe），交由后续退出码与 JSON 严格校验。
             if let Err(err) = stdin.write_all(&payload) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HookError::Io(format!("write hook stdin failed: {err}")));
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(HookError::Io(format!("write hook stdin failed: {err}")));
+                }
             }
         }
 
