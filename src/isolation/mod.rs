@@ -1,6 +1,7 @@
 //! 操作系统级内核沙盒加固（全仓维持 `#![forbid(unsafe_code)]`）：
 //! - Windows：基于 `win32job` 的 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），保证超时/退出时内核原子回收整棵子孙进程树；
-//! - Linux：基于 `landlock` LSM 的内核文件系统隔离（仅工作区与 `/tmp` 可写，系统目录只读）。
+//! - Linux：基于 `landlock` LSM 的内核文件系统隔离（仅工作区与 `/tmp` 可写，系统目录只读）；
+//! - macOS：基于系统原生 Seatbelt（`/usr/bin/sandbox-exec`）限制仅工作区与临时目录可写，并阻断读取 SSH/AWS/钥匙串/浏览器凭据目录。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum OsSandboxMode {
     /// 仅启用用户态路径围栏与命令规则，不套用 OS 内核隔离。
     Off,
-    /// 默认启用：在支持的系统（Windows Job Object / Linux Landlock）自动加固，不支持时平滑降级。
+    /// 默认启用：在支持的系统（Windows Job Object / Linux Landlock / macOS Seatbelt）自动加固，不支持时平滑降级。
     #[default]
     Auto,
     /// 严格模式（Fail-Closed）：若当前内核/宿主环境无法施加 OS 级隔离则直接拒绝执行。
@@ -57,9 +58,13 @@ pub fn os_sandbox_backend_name() -> &'static str {
     {
         "Linux Landlock LSM (workspace RW / system RO)"
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        "policy-only (kernel isolation planned on this OS)"
+        "macOS Seatbelt (sandbox-exec: workspace RW + credential read deny)"
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        "policy-only (kernel isolation unavailable on this OS)"
     }
 }
 
@@ -91,10 +96,67 @@ pub fn probe_os_sandbox() -> Result<String, String> {
             Err(err) => Err(format!("Linux Landlock unavailable: {err}")),
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            Ok("macOS Seatbelt OK (/usr/bin/sandbox-exec available)".to_string())
+        } else {
+            Err("/usr/bin/sandbox-exec not found".to_string())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Ok("policy-only on this OS".to_string())
     }
+}
+
+/// 生成 macOS Seatbelt SBPL 策略（全平台可单测）：仅允许工作区与临时目录写入，并禁止读取常见敏感凭据目录。
+pub fn build_macos_seatbelt_profile(workspace: &Path, home: Option<&Path>) -> String {
+    let ws = escape_sbpl_string(&workspace.to_string_lossy());
+    let mut profile = format!(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny file-write*)\n\
+         (allow file-write*\n\
+           (subpath \"{ws}\")\n\
+           (subpath \"/tmp\")\n\
+           (subpath \"/private/tmp\")\n\
+           (subpath \"/var/tmp\")\n\
+           (subpath \"/private/var/tmp\")\n\
+           (subpath \"/var/folders\")\n\
+           (subpath \"/private/var/folders\")\n\
+           (subpath \"/dev\"))\n"
+    );
+
+    if let Some(home_dir) = home {
+        let secret_rel_dirs = [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Safari",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/Firefox",
+            "Library/Application Support/BraveSoftware",
+        ];
+        profile.push_str("(deny file-read*\n");
+        for rel in secret_rel_dirs {
+            let full = home_dir.join(rel);
+            let escaped = escape_sbpl_string(&full.to_string_lossy());
+            profile.push_str(&format!("  (subpath \"{escaped}\")\n"));
+        }
+        profile.push_str(")\n");
+    }
+
+    profile
+}
+
+fn escape_sbpl_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// 判断当前可执行文件是否为真正的 `freehand-box` 入口（避免单元测试 harness 二进制自调失败）。
@@ -125,7 +187,12 @@ pub fn run_isolate_trampoline(
     {
         run_linux_landlock_trampoline(mode, workspace, extra_read_roots, program, args)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = extra_read_roots;
+        run_macos_seatbelt_trampoline(mode, workspace, program, args)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (workspace, extra_read_roots);
         if mode == OsSandboxMode::Strict {
@@ -257,7 +324,49 @@ fn run_linux_landlock_trampoline(
     Err(format!("exec `{program}` after Landlock failed: {err}"))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn run_macos_seatbelt_trampoline(
+    mode: OsSandboxMode,
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+    if mode != OsSandboxMode::Off {
+        if Path::new(SANDBOX_EXEC).is_file() {
+            let canon_ws =
+                std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+            let profile = build_macos_seatbelt_profile(&canon_ws, home.as_deref());
+            let err = Command::new(SANDBOX_EXEC)
+                .arg("-p")
+                .arg(&profile)
+                .arg(program)
+                .args(args)
+                .exec();
+            return Err(format!(
+                "exec `{program}` under macOS Seatbelt failed: {err}"
+            ));
+        }
+        if mode == OsSandboxMode::Strict {
+            return Err(
+                "macOS `/usr/bin/sandbox-exec` not available (strict fail-closed)".to_string(),
+            );
+        }
+        eprintln!("[freehand-box] notice: `/usr/bin/sandbox-exec` unavailable; continuing with policy sandbox");
+    }
+
+    let err = Command::new(program).args(args).exec();
+    Err(format!("exec `{program}` failed: {err}"))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn run_plain_exec(program: &str, args: &[String]) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -270,7 +379,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_os_sandbox_modes_and_probes_host_kernel_capability() {
+    fn parses_os_sandbox_modes_probes_kernel_and_builds_seatbelt_profile() {
         assert_eq!(
             OsSandboxMode::parse_name("off").unwrap(),
             OsSandboxMode::Off
@@ -287,5 +396,65 @@ mod tests {
 
         let probe = probe_os_sandbox();
         assert!(probe.is_ok(), "host OS sandbox probe failed: {probe:?}");
+
+        let profile = build_macos_seatbelt_profile(
+            Path::new("/Users/dev/my \"app\""),
+            Some(Path::new("/Users/dev")),
+        );
+        assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains(r#"(subpath "/Users/dev/my \"app\"")"#));
+        assert!(profile.contains("(deny file-read*"));
+        assert!(profile.contains("Library/Keychains"));
+        assert!(profile.contains(".ssh"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enforces_real_macos_seatbelt_write_confinement() {
+        use std::process::Command;
+
+        let ws =
+            std::env::temp_dir().join(format!("freehand_box_seatbelt_test_{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let profile = build_macos_seatbelt_profile(&canon_ws, home.as_deref());
+
+        // 工作区内写入必须允许
+        let allowed_file = canon_ws.join("inside.txt");
+        let ok_status = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(&profile)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(format!("echo ok > '{}'", allowed_file.display()))
+            .status()
+            .unwrap();
+        assert!(ok_status.success(), "write inside workspace must succeed");
+
+        // 工作区与临时目录之外（$HOME 根下）写入必须被 macOS 内核拒绝
+        if let Some(ref home_dir) = home {
+            let denied_file = home_dir.join(format!(
+                ".freehand_box_seatbelt_denied_{}",
+                std::process::id()
+            ));
+            let deny_status = Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(&profile)
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg(format!("echo bad > '{}'", denied_file.display()))
+                .status()
+                .unwrap();
+            assert!(
+                !deny_status.success(),
+                "write outside workspace must be denied by Seatbelt"
+            );
+            let _ = std::fs::remove_file(&denied_file);
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

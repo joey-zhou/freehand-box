@@ -7,11 +7,12 @@
 
 [English](./README.md) | [简体中文](./README_CN.md) | [架构设计](./docs/ARCHITECTURE.md)
 
+[![Crates.io](https://img.shields.io/crates/v/freehand-box.svg)](https://crates.io/crates/freehand-box)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-v0.2.0%20就绪-brightgreen.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.3.0%20就绪-brightgreen.svg)](#路线图)
 
 <br/>
 
@@ -73,8 +74,8 @@ flowchart LR
   - 约 200 词极简系统提示词、单一 `shell` 工具与模型自管上下文修剪（`manage_context`），同时支持单次任务与交互式多轮 REPL。
 - **一行串联外部安全钩子 SPI（`--hook-preset`）**
   - 支持 `--hook-preset hookwall`（JSON `stdin`/`stdout`）与 `--hook-preset shield-onnx-bi`（严格限制 `127.0.0.1:18090/scan` 回环 HTTP，配合 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)），亦可自定义 `--hook-cmd` / `--hook-url`；钩子不可达、超时或响应异常一律 Fail-Closed 拒绝执行。
-- **OS 级内核沙盒加固与 JSONL 离线复盘（`--os-sandbox`、`replay`）**
-  - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 超时/退出时内核原子回收整棵子孙进程树）与 **Linux Landlock LSM**（内核强制仅工作区与 `/tmp` 可写、系统目录只读），全仓仍维持 `#![forbid(unsafe_code)]`。
+- **三端 OS 级内核沙盒加固与 JSONL 离线复盘（`--os-sandbox`、`replay`）**
+  - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 原子回收子孙进程树）、**Linux Landlock LSM**（仅工作区与 `/tmp` 可写、系统目录只读）与 **macOS Seatbelt**（`/usr/bin/sandbox-exec`：仅工作区/临时目录可写并阻断 SSH/AWS/钥匙串/浏览器凭据读取），全仓维持 `#![forbid(unsafe_code)]`。
   - 每次 `run` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
 
 ---
@@ -83,21 +84,23 @@ flowchart LR
 
 所有依赖均来自公开 crates.io，单仓完全自包含、`git clone` 后即可直接构建测试。
 
-### 安装方式
+### 一行安装
 
 ```bash
+# macOS / Linux（x86_64 & ARM64，强制 SHA-256 校验）
+curl -fsSL https://raw.githubusercontent.com/joey-zhou/freehand-box/main/install.sh | sh
+
+# Windows PowerShell（x64 & ARM64，强制 SHA-256 校验）
+irm https://raw.githubusercontent.com/joey-zhou/freehand-box/main/install.ps1 | iex
+
 # Windows 通过 Scoop 安装
 scoop install https://raw.githubusercontent.com/joey-zhou/freehand-box/main/bucket/freehand-box.json
 
-# 或直接下载 6 平台静态压缩包（Windows x64/ARM64、macOS ARM64/x64、Linux x64/ARM64 + SHA256SUMS.txt）
-# https://github.com/joey-zhou/freehand-box/releases/latest
-# winget 与 Homebrew 包清单位于 packaging/winget/ 与 packaging/homebrew/
-
-# 或从源码编译（Rust 1.82+）
-git clone https://github.com/joey-zhou/freehand-box.git
-cd freehand-box
-cargo build --release
+# 或直接通过 Cargo 从 crates.io 安装（需 Rust 1.82+）
+cargo install freehand-box
 ```
+
+6 平台预编译压缩包与 `SHA256SUMS.txt` 同步发布在 [GitHub Releases](https://github.com/joey-zhou/freehand-box/releases/latest)，`winget`（`packaging/winget/`）与 Homebrew（`packaging/homebrew/`）清单亦已内置。
 
 ### 使用示例
 
@@ -164,7 +167,7 @@ timeout_ms = 5000
 - [x] **M0 — 仓库骨架与架构规范**：`#![forbid(unsafe_code)]` Rust CLI 骨架、`<5MB` 发布优化配置与安全沙盒/PTY 架构设计。
 - [x] **M1 — 原生 ConPTY/PTY + 工作区沙盒 + 费用硬熔断**：跨平台原生 PTY 执行层、目录白名单与符号链接拦截、红框 `[Y]/[N]/[E]` 审批闸门、纳美元硬熔断与实时 HUD。
 - [x] **M2 — FreeHand 极简循环、多模型适配、Hook SPI 与发布流水线**：约 200 词主循环与 `manage_context` 上下文修剪、`ureq` + `rustls` 多服务商适配、一行 `hookwall`/`shield-onnx-bi` 预设及 GitHub Actions 跨平台 CI/Release。
-- [x] **M3 — 内核级加固、审计回放与分发清单**：Windows Job Object（`KILL_ON_JOB_CLOSE`）与 Linux Landlock LSM 内核隔离（`--os-sandbox`）、JSONL 会话审计日志与 `freehand-box replay` 离线复盘，以及 `winget` / `scoop` / Homebrew 包清单。
+- [x] **M3 — 三端内核级加固、审计回放与全渠道分发**：Windows Job Object（`KILL_ON_JOB_CLOSE`）、Linux Landlock LSM 与 macOS Seatbelt（`sandbox-exec`）三端内核隔离（`--os-sandbox`）、JSONL 会话审计日志与 `freehand-box replay` 离线复盘、`install.sh` / `install.ps1` 一键脚本、crates.io 及 `winget` / `scoop` / Homebrew 清单。
 
 ---
 

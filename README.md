@@ -7,11 +7,12 @@
 
 [English](./README.md) | [简体中文](./README_CN.md) | [Architecture](./docs/ARCHITECTURE.md)
 
+[![Crates.io](https://img.shields.io/crates/v/freehand-box.svg)](https://crates.io/crates/freehand-box)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-v0.2.0%20Ready-brightgreen.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.3.0%20Ready-brightgreen.svg)](#roadmap)
 
 <br/>
 
@@ -74,7 +75,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 - **One-Line External Security Hook SPI (`--hook-preset`)**
   - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1:18090/scan` HTTP paired with [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
 - **OS Kernel Isolation & Offline JSONL Audit Replay (`--os-sandbox`, `replay`)**
-  - Optional OS-level kernel hardening (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup) and **Linux Landlock LSM** (kernel-enforced workspace RW / system RO confinement), while keeping `#![forbid(unsafe_code)]` across the entire crate.
+  - OS-level kernel hardening across all three platforms (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup), **Linux Landlock LSM** (workspace RW / system RO confinement), and **macOS Seatbelt** (`/usr/bin/sandbox-exec`: workspace RW + credential/keychain read deny), while keeping `#![forbid(unsafe_code)]` across the entire crate.
   - Every `run` session records structured JSONL events under `.freehand-box/sessions/<id>.jsonl` (or `--audit-log <path>`), inspectable offline via `freehand-box replay list` and `freehand-box replay --only-blocked`.
 
 ---
@@ -83,21 +84,23 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 
 All dependencies resolve strictly from public crates.io—100% self-contained after `git clone`.
 
-### Install
+### 1-Line Install
 
 ```bash
+# macOS / Linux (x86_64 & ARM64, fail-closed SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/joey-zhou/freehand-box/main/install.sh | sh
+
+# Windows PowerShell (x64 & ARM64, fail-closed SHA-256 verified)
+irm https://raw.githubusercontent.com/joey-zhou/freehand-box/main/install.ps1 | iex
+
 # Windows via Scoop
 scoop install https://raw.githubusercontent.com/joey-zhou/freehand-box/main/bucket/freehand-box.json
 
-# Prebuilt static archives (Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64 + SHA256SUMS.txt)
-# https://github.com/joey-zhou/freehand-box/releases/latest
-# Winget & Homebrew manifests are included under packaging/winget/ and packaging/homebrew/
-
-# Or build from source (Rust 1.82+)
-git clone https://github.com/joey-zhou/freehand-box.git
-cd freehand-box
-cargo build --release
+# Or install from crates.io via Cargo (Rust 1.82+)
+cargo install freehand-box
 ```
+
+Prebuilt archives + `SHA256SUMS.txt` are also published on [GitHub Releases](https://github.com/joey-zhou/freehand-box/releases/latest), alongside `winget` (`packaging/winget/`) and Homebrew (`packaging/homebrew/`) manifests.
 
 ### Usage
 
@@ -164,7 +167,7 @@ timeout_ms = 5000
 - [x] **M0 — Repository Scaffold & Architecture**: `#![forbid(unsafe_code)]` Rust CLI skeleton, `<5MB` release profile, and sandbox/PTY architecture spec.
 - [x] **M1 — Native ConPTY/PTY + Workspace Sandbox + Hard Budget Breaker**: Cross-platform shell runner (Windows ConPTY & Unix PTY), canonical workspace allowlist, red-border `[Y]/[N]/[E]` approval gate, and live Context/Cost/Time HUD with `--max-cost` nano-USD circuit breaker.
 - [x] **M2 — FreeHand Loop, Multi-Provider Clients, Hook SPI & Release CI**: ~200-word FreeHand loop with model-managed context pruning, `ureq` + `rustls` clients (OpenAI/Anthropic/Gemini/OpenRouter/Ollama/LM Studio), one-line `hookwall`/`shield-onnx-bi` presets, and cross-platform GitHub Actions CI/Release workflows.
-- [x] **M3 — Kernel Isolation, Audit Replay & Package Manifests**: Windows Job Object (`KILL_ON_JOB_CLOSE`) and Linux Landlock LSM kernel hardening (`--os-sandbox`), structured JSONL session audit trails with offline `freehand-box replay`, and `winget` / `scoop` / Homebrew packaging manifests.
+- [x] **M3 — 3-OS Kernel Isolation, Audit Replay & Package Distribution**: Windows Job Object (`KILL_ON_JOB_CLOSE`), Linux Landlock LSM, and macOS Seatbelt (`sandbox-exec`) kernel hardening (`--os-sandbox`), structured JSONL session audit trails with offline `freehand-box replay`, 1-line `install.sh` / `install.ps1`, crates.io, and `winget` / `scoop` / Homebrew manifests.
 
 ---
 
