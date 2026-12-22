@@ -16,7 +16,8 @@ Key architectural principles:
 
 | Module | Path | Responsibilities |
 | :--- | :--- | :--- |
-| **CLI & Config** | `src/main.rs`, `src/config.rs` | Subcommand dispatch (`run`, `exec`, `policy`, `doctor`), Fail-Closed TOML policy loading (`deny_unknown_fields`), provider & hook preset resolution |
+| **CLI & Config** | `src/main.rs`, `src/config.rs` | Subcommand dispatch (`run`, `acp`, `exec`, `policy`, `replay`, `doctor`), Fail-Closed TOML policy loading (`deny_unknown_fields`), `--extra-read-root`, provider & hook preset resolution |
+| **ACP v1 Stdio Server** | `src/acp/` | Line-delimited JSON-RPC 2.0 over stdio (`initialize`, `session/new`, multi-turn `session/prompt`, `session/update`, live `session/cancel`, interactive `session/request_permission`), strict stdout protocol purity, unattended `--non-interactive` + `extra_read_roots` reuse |
 | **Sandbox Policy Gate** | `src/sandbox/` | Component-by-component kernel-canonicalized workspace path jail (prevents `..`, `cd ..`, cross-drive/UNC, and symlink/NTFS junction escapes), secret-path denylist (`.env`, `~/.ssh`, `~/.aws`, browser stores), destructive/RCE/exfiltration/hidden-Unicode (`U+E0000`) rules, inline red-border `[Y]/[N]/[E]` approval gate |
 | **External Hook SPI** | `src/hook/` | Standard JSON pre-exec contract (`stdin`/`stdout` subprocess or strictly loopback `127.0.0.1`/`[::1]` HTTP) with one-flag presets for `hookwall` and `shield-onnx-bi`, Fail-Closed on timeout, non-2xx, or malformed JSON |
 | **Budget & Context Meter** | `src/meter/` | Exact integer nano-USD accounting per provider pricing table (including cached input tokens and zero-cost `ollama/*` local models), compact live HUD, unbypassable pre-request and post-turn `--max-cost` hard circuit breaker |
@@ -75,7 +76,7 @@ Any non-zero exit code, non-2xx status, timeout, connection refusal, or unrecogn
 
 ## 5. Safety & Performance Budgets
 
-- **Binary Size**: `<5 MB` stripped release executable (`lto = true`, `opt-level = "z"`, `codegen-units = 1`, `panic = "abort"`).
+- **Binary Size & Zero-DLL Portability**: `<5 MB` stripped release executable (`lto = true`, `opt-level = "z"`, `codegen-units = 1`, `panic = "abort"`), with static MSVC CRT (`+crt-static`) on Windows x64 & ARM64 so clean Windows 10/11 machines require no external `vcruntime140.dll`.
 - **Cold Start**: `<10 ms` process readiness for `freehand-box doctor`.
 - **Unsafe Discipline**: Root crate (`src/lib.rs` and `src/main.rs`) enforces `#![forbid(unsafe_code)]`; OS PTY FFI remains isolated inside the audited `portable-pty` crate.
 - **Fail-Closed Default**: Policy parse errors, unknown TOML fields, invalid budgets, path canonicalization failures, and unreachable external hooks always deny execution.

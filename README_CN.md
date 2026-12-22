@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-v0.3.0%20就绪-brightgreen.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.4.0%20就绪-brightgreen.svg)](#路线图)
 
 <br/>
 
@@ -76,7 +76,10 @@ flowchart LR
   - 支持 `--hook-preset hookwall`（JSON `stdin`/`stdout`）与 `--hook-preset shield-onnx-bi`（严格限制 `127.0.0.1:18090/scan` 回环 HTTP，配合 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)），亦可自定义 `--hook-cmd` / `--hook-url`；钩子不可达、超时或响应异常一律 Fail-Closed 拒绝执行。
 - **三端 OS 级内核沙盒加固与 JSONL 离线复盘（`--os-sandbox`、`replay`）**
   - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 原子回收子孙进程树）、**Linux Landlock LSM**（仅工作区与 `/tmp` 可写、系统目录只读）与 **macOS Seatbelt**（`/usr/bin/sandbox-exec`：仅工作区/临时目录可写并阻断 SSH/AWS/钥匙串/浏览器凭据读取），全仓维持 `#![forbid(unsafe_code)]`。
-  - 每次 `run` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
+  - 每次 `run` / `acp` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
+- **标准 Agent Client Protocol 接入与无人值守运行（`freehand-box acp`）**
+  - 通过 stdio 传输 ACP v1 JSON-RPC 2.0（`stdout` 严格只输出 ACP 协议消息，诊断日志全走 `stderr`），原生支持 `initialize`、`session/new`（带 `cwd`）、同会话多轮 `session/prompt`、`session/update`（实时上报文本与工具进度）、实时 `session/cancel` 及交互式 `session/request_permission`。
+  - 完整复用现有沙盒、`--max-cost` 硬熔断、无人值守 `--non-interactive` 与 `--extra-read-root` / `extra_read_roots`（只读目录允许读取、禁止写入并直接向智能体与客户端回报原因，不阻塞等待终端输入），不影响原有 `run` 子命令。
 
 ---
 
@@ -128,6 +131,11 @@ freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "重
 # 5. 离线复盘会话 JSONL 审计日志
 freehand-box replay list
 freehand-box replay --only-blocked
+
+# 6. 通过标准 ACP v1（stdio）接入编辑器、IDE 或自动化客户端
+freehand-box acp --max-cost 0.50
+# 无人值守模式 + 工作区外只读授权目录：
+freehand-box acp --non-interactive --extra-read-root /path/to/docs --max-cost 0.50
 ```
 
 ### `.freehand-box.toml` 策略示例
@@ -168,6 +176,7 @@ timeout_ms = 5000
 - [x] **M1 — 原生 ConPTY/PTY + 工作区沙盒 + 费用硬熔断**：跨平台原生 PTY 执行层、目录白名单与符号链接拦截、红框 `[Y]/[N]/[E]` 审批闸门、纳美元硬熔断与实时 HUD。
 - [x] **M2 — FreeHand 极简循环、多模型适配、Hook SPI 与发布流水线**：约 200 词主循环与 `manage_context` 上下文修剪、`ureq` + `rustls` 多服务商适配、一行 `hookwall`/`shield-onnx-bi` 预设及 GitHub Actions 跨平台 CI/Release。
 - [x] **M3 — 三端内核级加固、审计回放与全渠道分发**：Windows Job Object（`KILL_ON_JOB_CLOSE`）、Linux Landlock LSM 与 macOS Seatbelt（`sandbox-exec`）三端内核隔离（`--os-sandbox`）、JSONL 会话审计日志与 `freehand-box replay` 离线复盘、`install.sh` / `install.ps1` 一键脚本、crates.io 及 `winget` / `scoop` / Homebrew 清单。
+- [x] **M4 — 标准 ACP v1（stdio）接入与 Windows 静态 CRT 零 DLL 依赖**：新增 `freehand-box acp`（`initialize` / `session/new` / 多轮 `session/prompt` / `session/update` / 实时 `session/cancel` / `session/request_permission`），强化 `--non-interactive` + `extra_read_roots` 写重定向拦截，并为 Windows x64/ARM64 开启静态 CRT（`+crt-static`）彻底摆脱 `vcruntime140.dll` 外部依赖。
 
 ---
 

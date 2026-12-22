@@ -330,6 +330,25 @@ mod tests {
             matches!(link_write_new, SandboxVerdict::RequireApproval(ref r)
             if r.findings.iter().any(|f| f.category == RiskCategory::OutsideWorkspace))
         );
+
+        // 显式授权 extra_read_roots：只读放行，重定向写入（`>`/`>>`）必须拦截
+        let ro_jail =
+            WorkspaceJail::new(&dir.workspace, std::slice::from_ref(&dir.outside), &[]).unwrap();
+        let ro_engine = SandboxEngine::new(ro_jail, vec![], Some("pwsh".to_string()), None);
+        let ro_file = dir.outside.join("passwords.txt");
+        let ro_out = dir.outside.join("tampered.txt");
+        assert_eq!(
+            ro_engine.inspect(&format!("cat \"{}\"", ro_file.display()), &dir.workspace),
+            SandboxVerdict::Allow
+        );
+        let ro_redirect_write = ro_engine.inspect(
+            &format!("cat \"{}\" > \"{}\"", ro_file.display(), ro_out.display()),
+            &dir.workspace,
+        );
+        assert!(
+            matches!(ro_redirect_write, SandboxVerdict::RequireApproval(ref r)
+            if r.findings.iter().any(|f| f.category == RiskCategory::OutsideWorkspace))
+        );
     }
 
     #[test]

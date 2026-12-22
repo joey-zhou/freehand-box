@@ -300,8 +300,11 @@ fn inspect_single_stage(
     let read_only = is_read_only_command(&cmd);
     let path_tokens = extract_path_candidates(&cmd, args);
 
-    for raw_path in path_tokens {
-        let verdict = jail.check_path(&raw_path, effective_cwd, read_only);
+    for candidate in path_tokens {
+        let raw_path = candidate.raw;
+        // 重定向写入目标（`>`/`>>`）或显式输出参数（`-o`/`-OutFile`）绝不可借 `extra_read_roots` 放行。
+        let allow_read_root = read_only && !candidate.is_write;
+        let verdict = jail.check_path(&raw_path, effective_cwd, allow_read_root);
         let resolved_opt = match &verdict {
             PathVerdict::Allowed(p) => Some(p.as_path()),
             PathVerdict::OutsideWorkspace { resolved, .. } => Some(resolved.as_path()),
@@ -652,57 +655,79 @@ fn check_privilege_and_persistence(
     }
 }
 
+struct PathCandidate {
+    raw: String,
+    is_write: bool,
+}
+
 /// 从单条命令参数中提取需要接受工作区围栏与敏感文件校验的路径候选。
-fn extract_path_candidates(cmd: &str, args: &[String]) -> Vec<String> {
+fn extract_path_candidates(cmd: &str, args: &[String]) -> Vec<PathCandidate> {
     let mut paths = Vec::new();
-    let mut expect_path_next = false;
+    let mut expect_path_next: Option<bool> = None;
 
     for (idx, raw) in args.iter().enumerate() {
-        // 处理重定向操作符：`> file`、`>>file`、`2>file`、`<file`
-        if let Some(target) = strip_redirection_prefix(raw) {
+        // 处理重定向操作符：`> file`、`>>file`、`2>file`（写）与 `<file`（读）
+        if let Some((target, is_write)) = strip_redirection_prefix(raw) {
             if target.is_empty() {
-                expect_path_next = true;
+                expect_path_next = Some(is_write);
             } else if !is_benign_dev_null(target) {
-                paths.push(target.to_string());
+                paths.push(PathCandidate {
+                    raw: target.to_string(),
+                    is_write,
+                });
             }
             continue;
         }
 
-        if expect_path_next {
-            expect_path_next = false;
+        if let Some(is_write) = expect_path_next.take() {
             if !raw.is_empty() && !is_benign_dev_null(raw) && !is_url(raw) {
-                paths.push(raw.clone());
+                paths.push(PathCandidate {
+                    raw: raw.clone(),
+                    is_write,
+                });
             }
             continue;
         }
 
         let low = raw.to_ascii_lowercase();
 
-        // 紧跟路径参数的常见标志
+        // 紧跟输出/写入路径参数的标志（绝不可按只读放行）
+        if matches!(
+            low.as_str(),
+            "-o" | "--output" | "-outfile" | "-destination"
+        ) {
+            expect_path_next = Some(true);
+            continue;
+        }
+
+        // 紧跟通用路径参数的常见标志
         if matches!(
             low.as_str(),
             "-f" | "--file"
-                | "-o"
-                | "--output"
                 | "-c"
                 | "-path"
                 | "-literalpath"
-                | "-destination"
                 | "-infile"
-                | "-outfile"
                 | "--config"
                 | "--workdir"
         ) {
-            expect_path_next = true;
+            expect_path_next = Some(false);
             continue;
         }
 
         // `--flag=value` / `-Path:value` 形式拆出值部分
         if raw.starts_with('-') {
-            if let Some((_, val)) = raw.split_once('=') {
+            if let Some((flag_name, val)) = raw.split_once('=') {
                 let cleaned = val.trim_start_matches('@');
                 if looks_like_path_or_secret(cleaned) {
-                    paths.push(cleaned.to_string());
+                    let is_write = matches!(
+                        flag_name.to_ascii_lowercase().as_str(),
+                        "--output" | "-o" | "-outfile" | "-destination"
+                    );
+                    paths.push(PathCandidate {
+                        raw: cleaned.to_string(),
+                        is_write,
+                    });
                 }
             }
             continue;
@@ -711,13 +736,19 @@ fn extract_path_candidates(cmd: &str, args: &[String]) -> Vec<String> {
         // `curl -d @.env` / `-F file=@secret.key` 中的 `@path`
         if let Some(at_path) = raw.strip_prefix('@') {
             if !at_path.is_empty() {
-                paths.push(at_path.to_string());
+                paths.push(PathCandidate {
+                    raw: at_path.to_string(),
+                    is_write: false,
+                });
             }
             continue;
         }
         if let Some((_, rhs)) = raw.split_once("=@") {
             if !rhs.is_empty() {
-                paths.push(rhs.to_string());
+                paths.push(PathCandidate {
+                    raw: rhs.to_string(),
+                    is_write: false,
+                });
             }
             continue;
         }
@@ -730,21 +761,27 @@ fn extract_path_candidates(cmd: &str, args: &[String]) -> Vec<String> {
         // 明确以路径为操作对象的命令（如 cat/cd/rm/cp/mv/Get-Content/Remove-Item 等）
         if is_chdir_command(cmd) && idx == 0 {
             if raw != "-" {
-                paths.push(raw.clone());
+                paths.push(PathCandidate {
+                    raw: raw.clone(),
+                    is_write: false,
+                });
             }
             continue;
         }
 
         if is_path_taking_command(cmd) || looks_like_path_or_secret(raw) {
-            paths.push(raw.clone());
+            paths.push(PathCandidate {
+                raw: raw.clone(),
+                is_write: false,
+            });
         }
     }
 
     paths
 }
 
-fn strip_redirection_prefix(token: &str) -> Option<&str> {
-    let trimmed = token
+fn strip_redirection_prefix(token: &str) -> Option<(&str, bool)> {
+    let (trimmed, is_write) = if let Some(rest) = token
         .strip_prefix("1>>")
         .or_else(|| token.strip_prefix("2>>"))
         .or_else(|| token.strip_prefix("&>>"))
@@ -753,12 +790,17 @@ fn strip_redirection_prefix(token: &str) -> Option<&str> {
         .or_else(|| token.strip_prefix("&>"))
         .or_else(|| token.strip_prefix(">>"))
         .or_else(|| token.strip_prefix('>'))
-        .or_else(|| token.strip_prefix('<'))?;
+    {
+        (rest, true)
+    } else {
+        let rest = token.strip_prefix('<')?;
+        (rest, false)
+    };
     // `2>&1` 是文件描述符重定向而非文件路径
     if trimmed.starts_with('&') {
         return None;
     }
-    Some(trimmed)
+    Some((trimmed, is_write))
 }
 
 fn is_benign_dev_null(raw: &str) -> bool {
@@ -853,6 +895,8 @@ fn is_read_only_command(cmd: &str) -> bool {
             | "type"
             | "gc"
             | "get-content"
+            | "get-item"
+            | "gi"
             | "head"
             | "tail"
             | "less"
@@ -867,6 +911,8 @@ fn is_read_only_command(cmd: &str) -> bool {
             | "grep"
             | "rg"
             | "findstr"
+            | "select-string"
+            | "sls"
     )
 }
 

@@ -229,6 +229,7 @@ pub struct RuntimeConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigOverrides {
     pub workspace: Option<PathBuf>,
+    pub extra_read_roots: Vec<PathBuf>,
     pub policy_path: Option<PathBuf>,
     pub max_cost_usd: Option<f64>,
     pub model: Option<String>,
@@ -301,9 +302,29 @@ impl RuntimeConfig {
 
         let workspace = canonicalize_existing_dir(&raw_workspace, "workspace")?;
 
-        let mut extra_read_roots = Vec::with_capacity(policy_file.extra_read_roots.len());
+        let mut extra_read_roots = Vec::with_capacity(
+            policy_file.extra_read_roots.len() + overrides.extra_read_roots.len(),
+        );
+        let policy_base_dir = policy_source
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&workspace);
         for root in policy_file.extra_read_roots {
-            extra_read_roots.push(canonicalize_existing_dir(&root, "extra_read_roots")?);
+            let candidate = if root.is_absolute() {
+                root
+            } else {
+                policy_base_dir.join(root)
+            };
+            let canon = canonicalize_existing_dir(&candidate, "extra_read_roots")?;
+            if !extra_read_roots.contains(&canon) {
+                extra_read_roots.push(canon);
+            }
+        }
+        for root in overrides.extra_read_roots {
+            let canon = canonicalize_existing_dir(&root, "extra_read_roots")?;
+            if !extra_read_roots.contains(&canon) {
+                extra_read_roots.push(canon);
+            }
         }
 
         let max_cost_usd = overrides.max_cost_usd.or(policy_file.max_cost_usd);

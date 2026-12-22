@@ -1,0 +1,7 @@
+# Statically link the MSVC C runtime on Windows (x64 & ARM64) so release binaries
+# have zero external vcruntime140.dll dependency on clean Windows 10/11 machines.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

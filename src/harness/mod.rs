@@ -6,6 +6,8 @@
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -100,6 +102,33 @@ pub fn freehand_tools() -> Vec<ToolSpec> {
 pub enum StopReason {
     Completed,
     MaxTurnsReached,
+    Cancelled,
+}
+
+/// 主循环进度观察者（供 ACP `session/update` 等上层协议实时订阅文本和工具生命周期）。
+pub trait HarnessObserver {
+    fn on_assistant_text(&mut self, _text: &str) {}
+    fn on_tool_start(&mut self, _call_id: &str, _tool_name: &str, _raw_input: &Value) {}
+    fn on_tool_in_progress(&mut self, _call_id: &str) {}
+    fn on_tool_finished(
+        &mut self,
+        _call_id: &str,
+        _tool_name: &str,
+        _succeeded: bool,
+        _output: &str,
+        _raw_output: &Value,
+    ) {
+    }
+}
+
+/// CLI `run` 默认使用的零开销空观察者。
+pub struct NoopObserver;
+
+impl HarnessObserver for NoopObserver {}
+
+enum ToolDispatch {
+    Output(String),
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,13 +222,47 @@ impl FreeHandSession {
         meter: &mut BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
+        audit: Option<&mut AuditWriter>,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut observer = NoopObserver;
+        self.run_prompt_with_observer(
+            user_prompt,
+            provider,
+            sandbox,
+            runner,
+            meter,
+            gate,
+            hud_out,
+            audit,
+            &mut observer,
+            None,
+        )
+    }
+
+    /// 带实时事件观察者与协作取消信号的主循环入口（供 ACP 等协议复用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prompt_with_observer<W: Write>(
+        &mut self,
+        user_prompt: &str,
+        provider: &dyn ModelProvider,
+        sandbox: &SandboxEngine,
+        runner: &dyn ShellRunner,
+        meter: &mut BudgetMeter,
+        gate: &mut dyn ApprovalGate,
+        hud_out: &mut W,
         mut audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<RunOutcome, HarnessError> {
         self.messages.push(Message::user(user_prompt));
 
         let mut last_text = String::new();
 
         for _ in 0..self.opts.max_turns {
+            if is_cancelled(cancel.as_deref()) {
+                return Ok(self.cancelled_outcome(last_text, meter));
+            }
+
             let req = ChatRequest {
                 system_prompt: self.system_prompt.clone(),
                 messages: self.messages.clone(),
@@ -256,6 +319,15 @@ impl FreeHandSession {
 
             if !resp.text.trim().is_empty() {
                 last_text = resp.text.clone();
+                observer.on_assistant_text(&resp.text);
+            }
+
+            if is_cancelled(cancel.as_deref()) {
+                if !resp.text.is_empty() {
+                    self.messages
+                        .push(Message::assistant(resp.text, Vec::new()));
+                }
+                return Ok(self.cancelled_outcome(last_text, meter));
             }
 
             // 4. 无工具调用即表示本轮任务完成
@@ -291,8 +363,20 @@ impl FreeHandSession {
             self.messages
                 .push(Message::assistant(resp.text, calls.clone()));
 
+            let mut cancelled_mid_turn = false;
             for call in calls {
-                let output = self.dispatch_tool_call(
+                if cancelled_mid_turn || is_cancelled(cancel.as_deref()) {
+                    cancelled_mid_turn = true;
+                    // 保持严格的 assistant(tool_calls) <-> tool_result 配对不变量，确保取消后同一会话仍可续聊。
+                    self.messages.push(Message::tool_result(
+                        call.id,
+                        call.name,
+                        "[CANCELLED BY CLIENT]".to_string(),
+                    ));
+                    continue;
+                }
+
+                match self.dispatch_tool_call(
                     &call,
                     sandbox,
                     runner,
@@ -300,9 +384,26 @@ impl FreeHandSession {
                     gate,
                     hud_out,
                     audit.as_deref_mut(),
-                )?;
-                self.messages
-                    .push(Message::tool_result(call.id, call.name, output));
+                    observer,
+                    cancel.clone(),
+                )? {
+                    ToolDispatch::Output(output) => {
+                        self.messages
+                            .push(Message::tool_result(call.id, call.name, output));
+                    }
+                    ToolDispatch::Cancelled => {
+                        cancelled_mid_turn = true;
+                        self.messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "[CANCELLED BY CLIENT]".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            if cancelled_mid_turn {
+                return Ok(self.cancelled_outcome(last_text, meter));
             }
         }
 
@@ -317,6 +418,18 @@ impl FreeHandSession {
         })
     }
 
+    fn cancelled_outcome(&self, final_text: String, meter: &BudgetMeter) -> RunOutcome {
+        RunOutcome {
+            final_text,
+            turns: meter.turns(),
+            tool_executions: self.tool_executions,
+            sandbox_denials: self.sandbox_denials,
+            context_prunes: self.context_prunes,
+            spent_usd: meter.spent_usd(),
+            stop_reason: StopReason::Cancelled,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_tool_call<W: Write>(
         &mut self,
@@ -327,13 +440,26 @@ impl FreeHandSession {
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
         audit: Option<&mut AuditWriter>,
-    ) -> Result<String, HarnessError> {
+        observer: &mut dyn HarnessObserver,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ToolDispatch, HarnessError> {
         match call.name.as_str() {
-            "shell" => self.execute_shell_tool(call, sandbox, runner, meter, gate, hud_out, audit),
-            "manage_context" => Ok(self.execute_context_tool(call, audit)),
-            other => Ok(format!(
-                "[TOOL ERROR] unknown tool `{other}`. Available tools: `shell`, `manage_context`."
+            "shell" => self.execute_shell_tool(
+                call, sandbox, runner, meter, gate, hud_out, audit, observer, cancel,
+            ),
+            "manage_context" => Ok(ToolDispatch::Output(
+                self.execute_context_tool(call, audit, observer),
             )),
+            other => {
+                let raw_in = serde_json::from_str::<Value>(&call.arguments_json)
+                    .unwrap_or_else(|_| json!({ "raw": call.arguments_json }));
+                let msg = format!(
+                    "[TOOL ERROR] unknown tool `{other}`. Available tools: `shell`, `manage_context`."
+                );
+                observer.on_tool_start(&call.id, other, &raw_in);
+                observer.on_tool_finished(&call.id, other, false, &msg, &json!({ "error": msg }));
+                Ok(ToolDispatch::Output(msg))
+            }
         }
     }
 
@@ -347,30 +473,49 @@ impl FreeHandSession {
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
         mut audit: Option<&mut AuditWriter>,
-    ) -> Result<String, HarnessError> {
+        observer: &mut dyn HarnessObserver,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ToolDispatch, HarnessError> {
         let parsed: Value = match serde_json::from_str(&call.arguments_json) {
             Ok(v) => v,
             Err(err) => {
-                return Ok(format!(
-                    "[TOOL ERROR] invalid JSON arguments for `shell`: {err}"
-                ));
+                let msg = format!("[TOOL ERROR] invalid JSON arguments for `shell`: {err}");
+                observer.on_tool_start(&call.id, "shell", &json!({ "raw": call.arguments_json }));
+                observer.on_tool_finished(&call.id, "shell", false, &msg, &json!({ "error": msg }));
+                return Ok(ToolDispatch::Output(msg));
             }
         };
 
+        observer.on_tool_start(&call.id, "shell", &parsed);
+
         let Some(command) = parsed.get("command").and_then(Value::as_str) else {
-            return Ok("[TOOL ERROR] `shell` tool requires a string `command` field.".to_string());
+            let msg = "[TOOL ERROR] `shell` tool requires a string `command` field.".to_string();
+            observer.on_tool_finished(&call.id, "shell", false, &msg, &json!({ "error": msg }));
+            return Ok(ToolDispatch::Output(msg));
         };
         let command = command.trim();
         if command.is_empty() {
-            return Ok("[TOOL ERROR] `shell` command cannot be empty.".to_string());
+            let msg = "[TOOL ERROR] `shell` command cannot be empty.".to_string();
+            observer.on_tool_finished(&call.id, "shell", false, &msg, &json!({ "error": msg }));
+            return Ok(ToolDispatch::Output(msg));
         }
 
         let _ = writeln!(hud_out, "[shell] $ {command}");
         let _ = hud_out.flush();
 
-        // 必经路径：工作区路径围栏 + 敏感凭据/高危规则 + 外部 Hook SPI + 红框交互审批
+        // 必经路径：工作区路径围栏 + 敏感凭据/高危规则 + 外部 Hook SPI + 审批闸门
         match sandbox.authorize(command, &self.opts.workspace, gate) {
             AuthorizationOutcome::Denied(report) => {
+                if is_cancelled(cancel.as_deref()) {
+                    observer.on_tool_finished(
+                        &call.id,
+                        "shell",
+                        false,
+                        "[CANCELLED BY CLIENT]",
+                        &json!({ "cancelled": true }),
+                    );
+                    return Ok(ToolDispatch::Cancelled);
+                }
                 self.sandbox_denials += 1;
                 let audit_findings: Vec<String> = report
                     .findings
@@ -388,19 +533,42 @@ impl FreeHandSession {
                         approved_command: None,
                         required_approval: true,
                         hard_deny: report.hard_deny,
-                        findings: audit_findings,
+                        findings: audit_findings.clone(),
                     });
                 }
-                Ok(format!(
-                    "[SANDBOX DENIED: {}]\nCommand was NOT executed.\nReasons:\n{}\nDo not attempt to bypass sandbox rules; adjust your plan safely inside the workspace.",
-                    report.banner_summary(),
+                let banner = report.banner_summary();
+                let denied_text = format!(
+                    "[SANDBOX DENIED: {banner}]\nCommand was NOT executed.\nReasons:\n{}\nDo not attempt to bypass sandbox rules; adjust your plan safely inside the workspace.",
                     reasons.join("\n")
-                ))
+                );
+                observer.on_tool_finished(
+                    &call.id,
+                    "shell",
+                    false,
+                    &denied_text,
+                    &json!({
+                        "denied": true,
+                        "hardDeny": report.hard_deny,
+                        "banner": banner,
+                        "reasons": audit_findings,
+                    }),
+                );
+                Ok(ToolDispatch::Output(denied_text))
             }
             AuthorizationOutcome::Approved {
                 command: approved_cmd,
                 required_approval,
             } => {
+                if is_cancelled(cancel.as_deref()) {
+                    observer.on_tool_finished(
+                        &call.id,
+                        "shell",
+                        false,
+                        "[CANCELLED BY CLIENT]",
+                        &json!({ "cancelled": true }),
+                    );
+                    return Ok(ToolDispatch::Cancelled);
+                }
                 if let Some(w) = audit.as_deref_mut() {
                     let _ = w.record(AuditEvent::SandboxDecision {
                         command: command.to_string(),
@@ -412,6 +580,8 @@ impl FreeHandSession {
                     });
                 }
 
+                observer.on_tool_in_progress(&call.id);
+
                 let req = ExecRequest::new(
                     approved_cmd.clone(),
                     self.opts.workspace.clone(),
@@ -422,8 +592,33 @@ impl FreeHandSession {
                     self.opts.os_sandbox,
                     self.opts.workspace.clone(),
                     self.opts.extra_read_roots.clone(),
-                );
-                let result = runner.run(&req).map_err(HarnessError::Pty)?;
+                )
+                .with_cancel(cancel);
+
+                let result = match runner.run(&req) {
+                    Ok(res) => res,
+                    Err(PtyError::Cancelled) => {
+                        observer.on_tool_finished(
+                            &call.id,
+                            "shell",
+                            false,
+                            "[CANCELLED BY CLIENT]",
+                            &json!({ "cancelled": true }),
+                        );
+                        return Ok(ToolDispatch::Cancelled);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        observer.on_tool_finished(
+                            &call.id,
+                            "shell",
+                            false,
+                            &msg,
+                            &json!({ "error": msg }),
+                        );
+                        return Err(HarnessError::Pty(err));
+                    }
+                };
                 self.tool_executions += 1;
 
                 if let Some(w) = audit {
@@ -458,19 +653,55 @@ impl FreeHandSession {
                         ctx_pct
                     ));
                 }
-                Ok(text)
+
+                let succeeded = result.exit_code == 0 && !result.timed_out;
+                observer.on_tool_finished(
+                    &call.id,
+                    "shell",
+                    succeeded,
+                    &text,
+                    &json!({
+                        "exitCode": result.exit_code,
+                        "durationMs": result.duration.as_millis() as u64,
+                        "timedOut": result.timed_out,
+                        "truncated": result.truncated,
+                        "osIsolated": result.os_isolated,
+                    }),
+                );
+                Ok(ToolDispatch::Output(text))
             }
         }
     }
 
     /// 模型自管上下文修剪（保留严格的 `assistant(tool_calls)` <-> `tool_result` 配对不变量）。
-    fn execute_context_tool(&mut self, call: &ToolCall, audit: Option<&mut AuditWriter>) -> String {
+    fn execute_context_tool(
+        &mut self,
+        call: &ToolCall,
+        audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+    ) -> String {
         let parsed: Value = match serde_json::from_str(&call.arguments_json) {
             Ok(v) => v,
             Err(err) => {
-                return format!("[TOOL ERROR] invalid JSON arguments for `manage_context`: {err}");
+                let msg =
+                    format!("[TOOL ERROR] invalid JSON arguments for `manage_context`: {err}");
+                observer.on_tool_start(
+                    &call.id,
+                    "manage_context",
+                    &json!({ "raw": call.arguments_json }),
+                );
+                observer.on_tool_finished(
+                    &call.id,
+                    "manage_context",
+                    false,
+                    &msg,
+                    &json!({ "error": msg }),
+                );
+                return msg;
             }
         };
+
+        observer.on_tool_start(&call.id, "manage_context", &parsed);
 
         let action = parsed
             .get("action")
@@ -512,6 +743,13 @@ impl FreeHandSession {
                 detail: reply.clone(),
             });
         }
+        observer.on_tool_finished(
+            &call.id,
+            "manage_context",
+            !reply.starts_with("[TOOL ERROR]"),
+            &reply,
+            &json!({ "action": action }),
+        );
         reply
     }
 
@@ -582,6 +820,10 @@ impl FreeHandSession {
 
         (dropped, before_bytes.saturating_sub(after_bytes))
     }
+}
+
+fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
 #[cfg(test)]

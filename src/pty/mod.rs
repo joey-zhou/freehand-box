@@ -6,7 +6,8 @@ use std::env;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,7 @@ pub struct ExecRequest {
     pub cols: u16,
     pub rows: u16,
     pub env_overrides: Vec<(String, String)>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ExecRequest {
@@ -186,6 +188,7 @@ impl ExecRequest {
             cols: DEFAULT_PTY_COLS,
             rows: DEFAULT_PTY_ROWS,
             env_overrides: Vec::new(),
+            cancel: None,
         }
     }
 
@@ -199,6 +202,17 @@ impl ExecRequest {
         self.workspace_root = Some(workspace_root);
         self.extra_read_roots = extra_read_roots;
         self
+    }
+
+    pub fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -219,6 +233,7 @@ pub enum PtyError {
     OpenPty(String),
     Spawn(String),
     Io(String),
+    Cancelled,
 }
 
 impl fmt::Display for PtyError {
@@ -228,6 +243,7 @@ impl fmt::Display for PtyError {
             Self::OpenPty(msg) => write!(f, "failed to open native PTY/ConPTY: {msg}"),
             Self::Spawn(msg) => write!(f, "failed to spawn shell command: {msg}"),
             Self::Io(msg) => write!(f, "PTY I/O error: {msg}"),
+            Self::Cancelled => write!(f, "shell command cancelled"),
         }
     }
 }
@@ -262,6 +278,9 @@ impl ShellRunner for NativePtyRunner {
     }
 
     fn run(&self, request: &ExecRequest) -> Result<ExecResult, PtyError> {
+        if request.is_cancelled() {
+            return Err(PtyError::Cancelled);
+        }
         let start = Instant::now();
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -332,6 +351,14 @@ impl ShellRunner for NativePtyRunner {
                     break;
                 }
                 Ok(None) => {
+                    if request.is_cancelled() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        #[cfg(windows)]
+                        conpty_writer.take();
+                        master.take();
+                        return Err(PtyError::Cancelled);
+                    }
                     if Instant::now() >= deadline {
                         timed_out = true;
                         let _ = child.kill();

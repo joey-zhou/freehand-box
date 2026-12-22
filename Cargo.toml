@@ -1,16 +1,16 @@
 [package]
 name = "freehand-box"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.82"
 authors = ["JoeyZhou"]
 license = "Apache-2.0"
-description = "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand: native Windows ConPTY & Unix PTY, workspace allowlist & OS kernel isolation (Job Object / Landlock / Seatbelt), hard USD circuit breaker, JSONL audit replay, and external security hook SPI"
+description = "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand: native Windows ConPTY & Unix PTY, workspace allowlist & OS kernel isolation (Job Object / Landlock / Seatbelt), hard USD circuit breaker, ACP over stdio, JSONL audit replay, and external security hook SPI"
 repository = "https://github.com/joey-zhou/freehand-box"
 readme = "README.md"
 keywords = ["freehand", "agent-harness", "sandbox", "windows", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["docs/assets/*", ".github/*", "packaging/*", "bucket/*", "install.sh", "install.ps1"]
+exclude = ["docs/assets/*", ".github/*", ".cargo/*", "packaging/*", "bucket/*", "install.sh", "install.ps1"]
 
 [lib]
 name = "freehand_box"

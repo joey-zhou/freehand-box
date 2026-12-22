@@ -5,6 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use freehand_box::acp::run_stdio_server;
 use freehand_box::audit::{
     list_session_digests, load_audit_records, render_replay, AuditEvent, AuditWriter,
 };
@@ -49,6 +50,9 @@ enum Command {
         prompt: Option<String>,
         opts: CliOptions,
     },
+    Acp {
+        opts: CliOptions,
+    },
     Exec {
         command: String,
         opts: CliOptions,
@@ -80,6 +84,7 @@ enum Command {
 #[derive(Debug, Default, PartialEq)]
 struct CliOptions {
     workspace: Option<PathBuf>,
+    extra_read_roots: Vec<PathBuf>,
     policy_path: Option<PathBuf>,
     max_cost_usd: Option<f64>,
     model: Option<String>,
@@ -132,6 +137,7 @@ impl CliOptions {
 
         Ok(ConfigOverrides {
             workspace: self.workspace,
+            extra_read_roots: self.extra_read_roots,
             policy_path: self.policy_path,
             max_cost_usd: self.max_cost_usd,
             model: self.model,
@@ -168,6 +174,7 @@ fn parse_cli(args: &[String]) -> Result<Command, String> {
         "replay" => parse_replay(&args[1..]),
         "exec" => parse_exec(&args[1..]),
         "run" => parse_run(&args[1..]),
+        "acp" => parse_acp(&args[1..]),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -393,6 +400,22 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     Ok(Command::Run { prompt, opts })
 }
 
+fn parse_acp(args: &[String]) -> Result<Command, String> {
+    let mut opts = CliOptions::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+            i += consumed;
+        } else {
+            return Err(format!("unknown option for `acp`: {arg}"));
+        }
+    }
+
+    Ok(Command::Acp { opts })
+}
+
 fn parse_common_option(
     args: &[String],
     idx: usize,
@@ -403,6 +426,11 @@ fn parse_common_option(
         "-w" | "--workspace" => {
             let val = require_value(args, idx, flag)?;
             opts.workspace = Some(PathBuf::from(val));
+            Ok(Some(2))
+        }
+        "--extra-read-root" => {
+            let val = require_value(args, idx, flag)?;
+            opts.extra_read_roots.push(PathBuf::from(val));
             Ok(Some(2))
         }
         "-p" | "--policy" => {
@@ -1080,6 +1108,12 @@ fn run_single_prompt(
     }
 }
 
+fn handle_acp(opts: CliOptions) -> Result<ExitCode, String> {
+    let overrides = opts.into_overrides()?;
+    run_stdio_server(overrides)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_help() {
     println!(
         "freehand-box v{VERSION}
@@ -1090,6 +1124,7 @@ USAGE:
 
 COMMANDS:
   run [PROMPT]                   Launch the sandboxed FreeHand loop (single-shot or REPL)
+  acp                            Serve Agent Client Protocol (ACP v1) JSON-RPC over stdio
   exec [--] <COMMAND>            Run a command via sandbox, approval gate, OS isolation & PTY
   policy [show|check|test <CMD>] Inspect, validate, or dry-run workspace & command guard policy
   replay [list | <FILE.jsonl>]   Inspect recorded JSONL audit trails offline (`--only-blocked`, `--json`)
@@ -1100,6 +1135,7 @@ COMMANDS:
 
 OPTIONS:
   -w, --workspace <DIR>        Workspace root allowlist (default: current directory)
+      --extra-read-root <DIR>  Additional read-only directory outside workspace (repeatable)
   -p, --policy <FILE>          TOML policy file (default: .freehand-box.toml if present)
       --max-cost <USD>         Hard USD budget circuit breaker (fail-closed)
   -m, --model <NAME>           Model name (default: claude-sonnet-4-5; e.g. ollama/qwen2.5-coder)
@@ -1164,6 +1200,7 @@ fn main() -> ExitCode {
         Ok(Command::Replay { action, opts }) => handle_replay(action, opts),
         Ok(Command::Exec { command, opts }) => handle_exec(command, opts),
         Ok(Command::Run { prompt, opts }) => handle_run(prompt, opts),
+        Ok(Command::Acp { opts }) => handle_acp(opts),
         Err(msg) => {
             eprintln!("error: {msg}\nRun `freehand-box --help` for usage.");
             return ExitCode::FAILURE;
@@ -1291,6 +1328,27 @@ mod tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+
+        let acp = parse_cli(&vec_s(&[
+            "acp",
+            "--non-interactive",
+            "--extra-read-root",
+            "/approved/docs",
+            "--max-cost",
+            "0.25",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            acp,
+            Command::Acp {
+                opts: CliOptions {
+                    non_interactive: true,
+                    max_cost_usd: Some(cap),
+                    ref extra_read_roots,
+                    ..
+                }
+            } if (cap - 0.25).abs() < f64::EPSILON && extra_read_roots == &[PathBuf::from("/approved/docs")]
+        ));
     }
 
     #[test]
