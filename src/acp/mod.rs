@@ -65,17 +65,44 @@ impl AcpRuntimeFactory for DefaultAcpRuntimeFactory {
     }
 }
 
+struct StreamingAcpRuntimeFactory;
+
+impl AcpRuntimeFactory for StreamingAcpRuntimeFactory {
+    fn create_runner(&self, cfg: &RuntimeConfig) -> Result<Box<dyn ShellRunner>, String> {
+        DefaultAcpRuntimeFactory.create_runner(cfg)
+    }
+
+    fn create_provider(
+        &self,
+        cfg: &RuntimeConfig,
+    ) -> Result<Box<dyn ModelProvider>, ProviderError> {
+        Ok(Box::new(
+            HttpProvider::from_config(cfg)?.with_streaming(cfg),
+        ))
+    }
+}
+
 /// 运行生产 stdio ACP 智能体主循环（`stdout` 独占输出 ACP JSON-RPC，诊断输出走 `stderr`）。
 pub fn run_stdio_server(base_overrides: ConfigOverrides) -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let stderr = io::stderr();
+    run_stdio_server_with_streaming(base_overrides, false)
+}
+
+/// `acp --stream` 仅为兼容 Chat Completions 的端点启用 SSE。
+pub fn run_stdio_server_with_streaming(
+    base_overrides: ConfigOverrides,
+    stream: bool,
+) -> Result<(), String> {
+    let factory: Arc<dyn AcpRuntimeFactory> = if stream {
+        Arc::new(StreamingAcpRuntimeFactory)
+    } else {
+        Arc::new(DefaultAcpRuntimeFactory)
+    };
     serve_stream(
-        stdin,
-        stdout,
-        stderr,
+        io::stdin(),
+        io::stdout(),
+        io::stderr(),
         base_overrides,
-        Arc::new(DefaultAcpRuntimeFactory),
+        factory,
     )
 }
 

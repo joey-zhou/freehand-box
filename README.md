@@ -134,6 +134,8 @@ freehand-box replay --only-blocked
 
 # 6. Connect from an editor, IDE, or automation client via ACP v1 over stdio
 freehand-box acp --max-cost 0.50
+# Opt in to incremental replies on Chat Completions endpoints supporting SSE and include_usage:
+freehand-box acp --stream --provider openai --model gpt-4.1
 # Unattended ACP mode with an approved read-only directory outside workspace:
 freehand-box acp --non-interactive --extra-read-root /path/to/docs --max-cost 0.50
 ```
