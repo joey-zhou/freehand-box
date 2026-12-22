@@ -1,20 +1,22 @@
 {
-    "version": "0.3.0",
-    "description": "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand with native Windows ConPTY, workspace allowlist, 3-OS kernel isolation (Job Object / Landlock / Seatbelt), hard USD budget breaker, and JSONL audit replay",
+    "version": "0.4.0",
+    "description": "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand (native Windows ConPTY, workspace allowlist, OS kernel isolation, hard USD circuit breaker, ACP over stdio, JSONL replay)",
     "homepage": "https://github.com/joey-zhou/freehand-box",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.3.0/freehand-box-v0.3.0-x86_64-pc-windows-msvc.zip",
-            "hash": "70238b7527008b26e43b1c96e9236b166ac5732a8439cbf6d947787ac3798df2"
+            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-x86_64-pc-windows-msvc.zip",
+            "hash": "6d1412d61bd92b9e576764fa6edb8bfda6ca417574110a47d1317c2bef0e916f"
         },
         "arm64": {
-            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.3.0/freehand-box-v0.3.0-aarch64-pc-windows-msvc.zip",
-            "hash": "6a916b5015d4b60d682457fdde8b3b6e0b8ad07b71890daf07231e97f288185b"
+            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-aarch64-pc-windows-msvc.zip",
+            "hash": "6ce36a3549f5a581770f6bfe93b868954d9e4ed91573cda6794d8d1e4cacddc0"
         }
     },
     "bin": "freehand-box.exe",
-    "checkver": "github",
+    "checkver": {
+        "github": "https://github.com/joey-zhou/freehand-box"
+    },
     "autoupdate": {
         "architecture": {
             "64bit": {
