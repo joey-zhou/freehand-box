@@ -5,7 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use freehand_box::acp::run_stdio_server;
+use freehand_box::acp::run_stdio_server_with_streaming;
 use freehand_box::audit::{
     list_session_digests, load_audit_records, render_replay, AuditEvent, AuditWriter,
 };
@@ -52,6 +52,7 @@ enum Command {
     },
     Acp {
         opts: CliOptions,
+        stream: bool,
     },
     Exec {
         command: String,
@@ -402,18 +403,22 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
 
 fn parse_acp(args: &[String]) -> Result<Command, String> {
     let mut opts = CliOptions::default();
+    let mut stream = false;
     let mut i = 0;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+        if arg == "--stream" {
+            stream = true;
+            i += 1;
+        } else if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
             i += consumed;
         } else {
             return Err(format!("unknown option for `acp`: {arg}"));
         }
     }
 
-    Ok(Command::Acp { opts })
+    Ok(Command::Acp { opts, stream })
 }
 
 fn parse_common_option(
@@ -1108,9 +1113,9 @@ fn run_single_prompt(
     }
 }
 
-fn handle_acp(opts: CliOptions) -> Result<ExitCode, String> {
+fn handle_acp(opts: CliOptions, stream: bool) -> Result<ExitCode, String> {
     let overrides = opts.into_overrides()?;
-    run_stdio_server(overrides)?;
+    run_stdio_server_with_streaming(overrides, stream)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1142,6 +1147,7 @@ OPTIONS:
       --provider <PRESET>      openai | anthropic | gemini | openrouter | ollama | lmstudio | custom
       --base-url <URL>         Override provider API base URL (local / enterprise gateway)
       --api-key-env <VAR>      Environment variable holding the API key
+      --stream                 ACP only: request Chat Completions SSE with usage
       --api-timeout <SECS>     Model HTTP request timeout in seconds (default: 120)
       --max-tokens <N>         Max output tokens per turn (default: 4096)
       --max-turns <N>          Max agent turns per prompt (default: 40)
@@ -1200,7 +1206,7 @@ fn main() -> ExitCode {
         Ok(Command::Replay { action, opts }) => handle_replay(action, opts),
         Ok(Command::Exec { command, opts }) => handle_exec(command, opts),
         Ok(Command::Run { prompt, opts }) => handle_run(prompt, opts),
-        Ok(Command::Acp { opts }) => handle_acp(opts),
+        Ok(Command::Acp { opts, stream }) => handle_acp(opts, stream),
         Err(msg) => {
             eprintln!("error: {msg}\nRun `freehand-box --help` for usage.");
             return ExitCode::FAILURE;
@@ -1329,6 +1335,10 @@ mod tests {
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
+        assert!(matches!(
+            parse_cli(&vec_s(&["acp", "--stream"])),
+            Ok(Command::Acp { stream: true, .. })
+        ));
         let acp = parse_cli(&vec_s(&[
             "acp",
             "--non-interactive",
@@ -1341,6 +1351,7 @@ mod tests {
         assert!(matches!(
             acp,
             Command::Acp {
+                stream: false,
                 opts: CliOptions {
                     non_interactive: true,
                     max_cost_usd: Some(cap),

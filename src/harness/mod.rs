@@ -16,8 +16,8 @@ use crate::audit::{preview_output, AuditEvent, AuditWriter};
 use crate::isolation::OsSandboxMode;
 use crate::meter::{BudgetExceeded, BudgetMeter};
 use crate::provider::{
-    estimate_request_tokens, ChatRequest, Message, MessageRole, ModelProvider, ProviderError,
-    ToolCall, ToolSpec,
+    estimate_request_tokens, ChatEvent, ChatRequest, Message, MessageRole, ModelProvider,
+    ProviderError, ToolCall, ToolSpec,
 };
 use crate::pty::{ExecRequest, PtyError, ShellRunner};
 use crate::sandbox::approval::ApprovalGate;
@@ -285,7 +285,19 @@ impl FreeHandSession {
             }
 
             // 2. 调用前沿或本地模型
-            let resp = provider.complete(&req).map_err(HarnessError::Provider)?;
+            let mut streamed = false;
+            let resp = provider
+                .complete_with_events(
+                    &req,
+                    &mut |event| match event {
+                        ChatEvent::TextDelta(text) => {
+                            streamed = true;
+                            observer.on_assistant_text(text);
+                        }
+                    },
+                    cancel.as_deref(),
+                )
+                .map_err(HarnessError::Provider)?;
 
             // 3. 入账并刷新实时 HUD
             let reported_ctx = resp
@@ -319,7 +331,9 @@ impl FreeHandSession {
 
             if !resp.text.trim().is_empty() {
                 last_text = resp.text.clone();
-                observer.on_assistant_text(&resp.text);
+                if !streamed {
+                    observer.on_assistant_text(&resp.text);
+                }
             }
 
             if is_cancelled(cancel.as_deref()) {

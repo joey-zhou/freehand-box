@@ -134,6 +134,8 @@ freehand-box replay --only-blocked
 
 # 6. 通过标准 ACP v1（stdio）接入编辑器、IDE 或自动化客户端
 freehand-box acp --max-cost 0.50
+# 在支持 SSE 和 include_usage 的 Chat Completions 端点上启用逐段输出：
+freehand-box acp --stream --provider openai --model gpt-4.1
 # 无人值守模式 + 工作区外只读授权目录：
 freehand-box acp --non-interactive --extra-read-root /path/to/docs --max-cost 0.50
 ```

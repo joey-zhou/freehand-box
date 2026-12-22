@@ -2,8 +2,11 @@
 //!
 //! 支持 OpenAI、Anthropic、Gemini、OpenRouter、本地 Ollama / LM Studio 与自定义兼容网关。
 
+mod stream;
+
 use std::env;
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -298,11 +301,25 @@ fn normalize_wire_model(kind: ProviderKind, model: &str) -> String {
     }
 }
 
+/// 增量只供显示；历史与用量仍以成功返回的完整 ChatResponse 为准。
+pub enum ChatEvent<'a> {
+    TextDelta(&'a str),
+}
+
 /// 统一模型调用抽象，便于主循环与单测完全解耦网络。
 pub trait ModelProvider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
     fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError>;
+
+    fn complete_with_events(
+        &self,
+        request: &ChatRequest,
+        _emit: &mut dyn FnMut(ChatEvent<'_>),
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.complete(request)
+    }
 }
 
 /// 保守估算本次请求输入 Token 数（约 3.5 字节/Token），供请求前硬预算熔断校验使用。
@@ -322,6 +339,7 @@ pub struct HttpProvider {
     endpoint: ProviderEndpoint,
     api_key: Option<String>,
     agent: Agent,
+    stream: Option<stream::Options>,
 }
 
 impl HttpProvider {
@@ -341,7 +359,15 @@ impl HttpProvider {
             endpoint,
             api_key,
             agent,
+            stream: None,
         }
+    }
+
+    pub(crate) fn with_streaming(mut self, cfg: &RuntimeConfig) -> Self {
+        self.stream = Some(stream::Options {
+            require_usage: cfg.max_cost_usd.is_some(),
+        });
+        self
     }
 
     pub fn endpoint(&self) -> &ProviderEndpoint {
@@ -353,6 +379,7 @@ impl HttpProvider {
         url: &str,
         extra_headers: &[(&str, &str)],
         payload: &Value,
+        stream: Option<stream::Sink<'_>>,
     ) -> Result<Value, ProviderError> {
         let body_bytes = serde_json::to_vec(payload)
             .map_err(|err| ProviderError::MalformedResponse(format!("encode request: {err}")))?;
@@ -361,7 +388,14 @@ impl HttpProvider {
             .agent
             .post(url)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
+            .header(
+                "Accept",
+                if stream.is_some() {
+                    "text/event-stream, application/json"
+                } else {
+                    "application/json"
+                },
+            )
             .header("User-Agent", USER_AGENT);
 
         for (k, v) in extra_headers {
@@ -373,6 +407,18 @@ impl HttpProvider {
             .map_err(|err| ProviderError::Transport(err.to_string()))?;
 
         let status = resp.status().as_u16();
+        if let Some(sink) = stream {
+            let mime = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next())
+                .unwrap_or_default()
+                .trim();
+            if resp.status().is_success() && mime.eq_ignore_ascii_case("text/event-stream") {
+                return stream::read(resp.body_mut().as_reader(), sink);
+            }
+        }
         let text = resp
             .body_mut()
             .read_to_string()
@@ -390,9 +436,17 @@ impl HttpProvider {
             .map_err(|err| ProviderError::MalformedResponse(format!("invalid JSON: {err}")))
     }
 
-    fn complete_openai(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+    fn complete_openai(
+        &self,
+        request: &ChatRequest,
+        sink: stream::Sink<'_>,
+    ) -> Result<ChatResponse, ProviderError> {
         let url = format!("{}/chat/completions", self.endpoint.base_url);
-        let payload = build_openai_payload(&self.endpoint.wire_model, request);
+        let mut payload = build_openai_payload(&self.endpoint.wire_model, request);
+        if self.stream.is_some() {
+            payload["stream"] = json!(true);
+            payload["stream_options"] = json!({"include_usage": true});
+        }
 
         let mut headers: Vec<(&str, &str)> = Vec::new();
         let bearer;
@@ -405,7 +459,10 @@ impl HttpProvider {
             headers.push(("X-Title", "freehand-box"));
         }
 
-        let json = self.post_json(&url, &headers, &payload)?;
+        let json = self.post_json(&url, &headers, &payload, self.stream.as_ref().map(|_| sink))?;
+        if let Some(options) = &self.stream {
+            options.check_usage(&json["usage"])?;
+        }
         parse_openai_response(&json)
     }
 
@@ -418,7 +475,7 @@ impl HttpProvider {
             headers.push(("x-api-key", key.as_str()));
         }
 
-        let json = self.post_json(&url, &headers, &payload)?;
+        let json = self.post_json(&url, &headers, &payload, None)?;
         parse_anthropic_response(&json)
     }
 
@@ -434,7 +491,7 @@ impl HttpProvider {
             headers.push(("x-goog-api-key", key.as_str()));
         }
 
-        let json = self.post_json(&url, &headers, &payload)?;
+        let json = self.post_json(&url, &headers, &payload, None)?;
         parse_gemini_response(&json)
     }
 }
@@ -449,8 +506,19 @@ impl ModelProvider for HttpProvider {
     }
 
     fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        self.complete_with_events(request, &mut |_| {}, None)
+    }
+
+    fn complete_with_events(
+        &self,
+        request: &ChatRequest,
+        emit: &mut dyn FnMut(ChatEvent<'_>),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ChatResponse, ProviderError> {
         match self.endpoint.protocol {
-            WireProtocol::OpenAiChat => self.complete_openai(request),
+            WireProtocol::OpenAiChat => {
+                self.complete_openai(request, stream::Sink { emit, cancel })
+            }
             WireProtocol::AnthropicMessages => self.complete_anthropic(request),
             WireProtocol::GeminiGenerateContent => self.complete_gemini(request),
         }
@@ -1019,6 +1087,53 @@ mod tests {
             received
         });
         (port, handle)
+    }
+
+    #[test]
+    fn delivers_text_before_the_server_sends_the_second_chunk() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = RuntimeConfig::load(ConfigOverrides {
+            base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+            api_timeout_secs: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+        let provider =
+            HttpProvider::with_key(ProviderEndpoint::from_config(&cfg), None).with_streaming(&cfg);
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let request = read_full_http_request(&mut sock);
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n: ping\r\n\r\n").unwrap();
+            let first = json!({"choices":[{"index":0,"delta":{"content":"你好"}}]});
+            write!(sock, "data: {first}\r\n\r\n").unwrap();
+            // 不用 sleep 猜时序：客户端未收到首段时，服务端绝不发送后续内容。
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let last =
+                json!({"choices":[{"index":0,"delta":{"content":"！"},"finish_reason":"stop"}]});
+            write!(sock, "data: {last}\n\ndata: [DONE]\n\n").unwrap();
+        });
+        let mut parts = Vec::new();
+        let result = provider
+            .complete_with_events(
+                &sample_chat_request(),
+                &mut |event| {
+                    let ChatEvent::TextDelta(text) = event;
+                    parts.push(text.to_owned());
+                    if parts.len() == 1 {
+                        tx.send(()).unwrap();
+                    }
+                },
+                None,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(parts, ["你好", "！"]);
+        assert_eq!(result.text, "你好！");
     }
 
     #[test]
