@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-v0.4.0%20就绪-brightgreen.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.5.0%20就绪-brightgreen.svg)](#路线图)
 
 <br/>
 
@@ -78,8 +78,8 @@ flowchart LR
   - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 原子回收子孙进程树）、**Linux Landlock LSM**（仅工作区与 `/tmp` 可写、系统目录只读）与 **macOS Seatbelt**（`/usr/bin/sandbox-exec`：仅工作区/临时目录可写并阻断 SSH/AWS/钥匙串/浏览器凭据读取），全仓维持 `#![forbid(unsafe_code)]`。
   - 每次 `run` / `acp` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
 - **标准 Agent Client Protocol 接入与无人值守运行（`freehand-box acp`）**
-  - 通过 stdio 传输 ACP v1 JSON-RPC 2.0（`stdout` 严格只输出 ACP 协议消息，诊断日志全走 `stderr`），原生支持 `initialize`、`session/new`（带 `cwd`）、同会话多轮 `session/prompt`、`session/update`（实时上报文本与工具进度）、实时 `session/cancel` 及交互式 `session/request_permission`。
-  - 完整复用现有沙盒、`--max-cost` 硬熔断、无人值守 `--non-interactive` 与 `--extra-read-root` / `extra_read_roots`（只读目录允许读取、禁止写入并直接向智能体与客户端回报原因，不阻塞等待终端输入），不影响原有 `run` 子命令。
+  - 通过 stdio 传输 ACP v1 JSON-RPC 2.0（`stdout` 严格只输出 ACP 协议消息，诊断日志全走 `stderr`），原生支持 `initialize`、`session/new`、`session/load`（重启恢复会话与历史回放）、同会话多轮 `session/prompt`、`session/update`（`agent_message_chunk`、可选 `--stream` 流式 SSE 正文、仅转发公开摘要的 `agent_thought_chunk`、`tool_call`/`tool_call_update` 与 `usage_update` 上下文/费用上报）、实时 `session/cancel`、`session/set_config_option`（切模型与按模型能力开放的 `thought_level`）及交互式 `session/request_permission`。
+  - 完整复用现有沙盒、`--max-cost` 硬熔断、无人值守 `--non-interactive`、`--extra-read-root` / `extra_read_roots`（只读放行、禁止写入）以及显式白名单授权的 stdio MCP 服务（`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`，默认 Fail-Closed 绝不执行未授权外部程序），不影响原有 `run` 子命令。
 
 ---
 
@@ -179,6 +179,7 @@ timeout_ms = 5000
 - [x] **M2 — FreeHand 极简循环、多模型适配、Hook SPI 与发布流水线**：约 200 词主循环与 `manage_context` 上下文修剪、`ureq` + `rustls` 多服务商适配、一行 `hookwall`/`shield-onnx-bi` 预设及 GitHub Actions 跨平台 CI/Release。
 - [x] **M3 — 三端内核级加固、审计回放与全渠道分发**：Windows Job Object（`KILL_ON_JOB_CLOSE`）、Linux Landlock LSM 与 macOS Seatbelt（`sandbox-exec`）三端内核隔离（`--os-sandbox`）、JSONL 会话审计日志与 `freehand-box replay` 离线复盘、`install.sh` / `install.ps1` 一键脚本、crates.io 及 `winget` / `scoop` / Homebrew 清单。
 - [x] **M4 — 标准 ACP v1（stdio）接入与 Windows 静态 CRT 零 DLL 依赖**：新增 `freehand-box acp`（`initialize` / `session/new` / 多轮 `session/prompt` / `session/update` / 实时 `session/cancel` / `session/request_permission`），强化 `--non-interactive` + `extra_read_roots` 写重定向拦截，并为 Windows x64/ARM64 开启静态 CRT（`+crt-static`）彻底摆脱 `vcruntime140.dll` 外部依赖。
+- [x] **M5 — ACP 完整交互能力与白名单 stdio MCP（`v0.5.0`）**：支持 `acp --stream` SSE 流式正文、公开推理摘要 `agent_thought_chunk`、`usage_update` 上下文/费用上报、`configOptions` + `session/set_config_option`（客户端切模型与按模型开放的 `thought_level`）、`session/load` 重启恢复与历史回放，以及默认 Fail-Closed 的白名单 stdio MCP 服务接入（`--allow-mcp` / `[[mcp_allowlist]]`）。
 
 ---
 

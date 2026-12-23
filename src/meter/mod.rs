@@ -7,6 +7,8 @@ use std::fmt;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 const NANOS_PER_USD: u128 = 1_000_000_000;
 const NANOS_PER_USD_F64: f64 = 1_000_000_000.0;
 
@@ -245,6 +247,17 @@ impl fmt::Display for BudgetExceeded {
 
 impl std::error::Error for BudgetExceeded {}
 
+/// 可持久化的会话用量快照（供 ACP `session/load` 恢复累计花费与上下文占用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeterSnapshot {
+    pub spent_nanos: u64,
+    pub total_input_tokens: u64,
+    pub total_cached_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub current_context_tokens: usize,
+    pub turns: u32,
+}
+
 /// 实时上下文/费用/耗时计量与硬预算熔断器。
 #[derive(Debug, Clone)]
 pub struct BudgetMeter {
@@ -330,6 +343,60 @@ impl BudgetMeter {
 
     pub fn turns(&self) -> u32 {
         self.turns
+    }
+
+    pub fn current_context_tokens(&self) -> usize {
+        self.current_context_tokens
+    }
+
+    pub fn total_input_tokens(&self) -> u64 {
+        self.total_input_tokens
+    }
+
+    pub fn total_cached_input_tokens(&self) -> u64 {
+        self.total_cached_input_tokens
+    }
+
+    pub fn total_output_tokens(&self) -> u64 {
+        self.total_output_tokens
+    }
+
+    pub fn snapshot(&self) -> MeterSnapshot {
+        MeterSnapshot {
+            spent_nanos: u64::try_from(self.spent_nanos).unwrap_or(u64::MAX),
+            total_input_tokens: self.total_input_tokens,
+            total_cached_input_tokens: self.total_cached_input_tokens,
+            total_output_tokens: self.total_output_tokens,
+            current_context_tokens: self.current_context_tokens,
+            turns: self.turns,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: MeterSnapshot) {
+        self.spent_nanos = u128::from(snap.spent_nanos);
+        self.total_input_tokens = snap.total_input_tokens;
+        self.total_cached_input_tokens = snap.total_cached_input_tokens;
+        self.total_output_tokens = snap.total_output_tokens;
+        self.current_context_tokens = snap.current_context_tokens;
+        self.turns = snap.turns;
+    }
+
+    /// 切换会话模型及单价表，同时完整保留已累计费用、轮次与 Token 统计。
+    pub fn switch_model(
+        &mut self,
+        model: impl Into<String>,
+        context_window_override: Option<usize>,
+    ) -> Result<(), String> {
+        let model = model.into();
+        let pricing = pricing_for_model(&model);
+        let context_window = context_window_override.unwrap_or(pricing.default_context_window);
+        if context_window == 0 {
+            return Err("context_window must be > 0".to_string());
+        }
+        self.model = model;
+        self.pricing = pricing;
+        self.context_window = context_window;
+        Ok(())
     }
 
     /// 每次向模型发起请求前必须调用的硬熔断检查；超额立即中止。

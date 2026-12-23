@@ -172,6 +172,14 @@ fn default_hook_timeout_ms() -> u64 {
     DEFAULT_HOOK_TIMEOUT_MS
 }
 
+/// 显式授权的 stdio MCP 服务白名单条目（Fail-Closed：未入白名单绝不启动外部进程）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAllowEntry {
+    pub name: String,
+    pub command: String,
+}
+
 /// TOML 策略文件结构（禁止未知字段，防止拼写错误导致策略静默失效）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +189,8 @@ pub struct PolicyFile {
     pub extra_read_roots: Vec<PathBuf>,
     pub max_cost_usd: Option<f64>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
     pub context_window: Option<usize>,
     pub shell: Option<String>,
     pub command_timeout_secs: Option<u64>,
@@ -194,6 +204,8 @@ pub struct PolicyFile {
     pub extra_secret_patterns: Vec<String>,
     #[serde(default)]
     pub extra_blocked_commands: Vec<String>,
+    #[serde(default)]
+    pub mcp_allowlist: Vec<McpAllowEntry>,
     pub provider: Option<ProviderFileConfig>,
     pub hook: Option<HookConfig>,
 }
@@ -205,6 +217,7 @@ pub struct RuntimeConfig {
     pub extra_read_roots: Vec<PathBuf>,
     pub max_cost_usd: Option<f64>,
     pub model: String,
+    pub available_models: Vec<String>,
     pub provider: ProviderKind,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
@@ -221,6 +234,7 @@ pub struct RuntimeConfig {
     pub audit_log_path: Option<PathBuf>,
     pub extra_secret_patterns: Vec<String>,
     pub extra_blocked_commands: Vec<String>,
+    pub mcp_allowlist: Vec<McpAllowEntry>,
     pub hook: HookConfig,
     pub policy_source: Option<PathBuf>,
 }
@@ -247,6 +261,7 @@ pub struct ConfigOverrides {
     pub os_sandbox: Option<OsSandboxMode>,
     pub audit_enabled: Option<bool>,
     pub audit_log_path: Option<PathBuf>,
+    pub mcp_allowlist: Vec<McpAllowEntry>,
     pub hook: Option<HookConfig>,
 }
 
@@ -444,11 +459,41 @@ impl RuntimeConfig {
             });
         }
 
+        let mut mcp_allowlist =
+            Vec::with_capacity(policy_file.mcp_allowlist.len() + overrides.mcp_allowlist.len());
+        for entry in policy_file
+            .mcp_allowlist
+            .into_iter()
+            .chain(overrides.mcp_allowlist)
+        {
+            let name = entry.name.trim().to_string();
+            let command = entry.command.trim().to_string();
+            if name.is_empty() || command.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp_allowlist",
+                    detail: "each MCP allowlist entry requires non-empty `name` and `command`"
+                        .to_string(),
+                });
+            }
+            let normalized = McpAllowEntry { name, command };
+            if !mcp_allowlist.contains(&normalized) {
+                mcp_allowlist.push(normalized);
+            }
+        }
+
+        let available_models: Vec<String> = policy_file
+            .available_models
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+
         Ok(Self {
             workspace,
             extra_read_roots,
             max_cost_usd,
             model,
+            available_models,
             provider,
             base_url,
             api_key_env: overrides.api_key_env.or(provider_file.api_key_env),
@@ -474,6 +519,7 @@ impl RuntimeConfig {
             audit_log_path: overrides.audit_log_path.or(policy_file.audit_log_path),
             extra_secret_patterns: policy_file.extra_secret_patterns,
             extra_blocked_commands: policy_file.extra_blocked_commands,
+            mcp_allowlist,
             hook,
             policy_source,
         })

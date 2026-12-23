@@ -8,21 +8,30 @@
 //! - 完整复用 `SandboxEngine`、`WorkspaceJail`（含 `extra_read_roots`）、`BudgetMeter`
 //!   与 `AuditWriter`，支持无人值守（`--non-interactive`）与交互式权限请求双模式。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::audit::{AuditEvent, AuditWriter};
-use crate::config::{ApprovalMode, ConfigOverrides, RuntimeConfig};
-use crate::harness::{FreeHandSession, HarnessError, HarnessObserver, HarnessOptions, StopReason};
+use crate::config::{ApprovalMode, ConfigOverrides, ProviderKind, RuntimeConfig};
+use crate::harness::{
+    FreeHandSession, HarnessError, HarnessObserver, HarnessOptions, HarnessSnapshot, StopReason,
+    TurnUsageSnapshot,
+};
 use crate::hook::build_hook;
-use crate::meter::BudgetMeter;
-use crate::provider::{HttpProvider, ModelProvider, ProviderError};
+use crate::mcp::{parse_acp_mcp_servers, McpManager, McpRejectedServer};
+use crate::meter::{BudgetMeter, MeterSnapshot};
+use crate::provider::{
+    supports_reasoning_effort, HttpProvider, MessageRole, ModelProvider, ProviderError,
+    ReasoningEffort,
+};
 use crate::pty::{NativePtyRunner, PtyError, ShellRunner};
 use crate::sandbox::approval::{ApprovalDecision, ApprovalGate, RiskReport};
 use crate::sandbox::path_guard::WorkspaceJail;
@@ -413,6 +422,7 @@ where
 }
 
 struct AcpSessionState {
+    session_id: String,
     cfg: RuntimeConfig,
     sandbox: SandboxEngine,
     runner: Box<dyn ShellRunner>,
@@ -420,7 +430,155 @@ struct AcpSessionState {
     meter: BudgetMeter,
     audit: Option<AuditWriter>,
     harness: FreeHandSession,
+    mcp: McpManager,
     control: Arc<SessionControl>,
+}
+
+const ACP_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAcpSession {
+    schema_version: u32,
+    session_id: String,
+    workspace: String,
+    model: String,
+    provider: ProviderKind,
+    meter: MeterSnapshot,
+    harness: HarnessSnapshot,
+}
+
+impl AcpSessionState {
+    fn config_options_json(&self) -> Value {
+        let mut opts = vec![json!({
+            "id": "model",
+            "name": "Model",
+            "description": "Active language model for subsequent prompt turns.",
+            "category": "model",
+            "type": "select",
+            "currentValue": self.cfg.model,
+            "options": build_model_select_options(&self.cfg),
+        })];
+
+        if supports_reasoning_effort(&self.cfg.model) {
+            opts.push(json!({
+                "id": "thought_level",
+                "name": "Reasoning Effort",
+                "description": "Reasoning effort for supported models (`default` preserves provider default).",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": self.harness.reasoning_effort().as_str(),
+                "options": [
+                    { "value": "default", "name": "Provider default" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ],
+            }));
+        }
+
+        Value::Array(opts)
+    }
+
+    fn apply_config_option(
+        &mut self,
+        config_id: &str,
+        value: &str,
+        strict: bool,
+    ) -> Result<bool, String> {
+        match config_id {
+            "model" => {
+                let candidate = value.trim();
+                if candidate.is_empty() {
+                    return if strict {
+                        Err("model value cannot be empty".to_string())
+                    } else {
+                        Ok(false)
+                    };
+                }
+                let allowed = build_model_names(&self.cfg);
+                if !allowed.iter().any(|m| m == candidate) {
+                    return if strict {
+                        Err(format!(
+                            "unsupported model `{candidate}` (available: {})",
+                            allowed.join(", ")
+                        ))
+                    } else {
+                        Ok(false)
+                    };
+                }
+                if self.cfg.model != candidate {
+                    self.cfg.model = candidate.to_string();
+                    if self.cfg.base_url.is_none() {
+                        self.cfg.provider = ProviderKind::infer_from_model(candidate);
+                    }
+                    self.meter
+                        .switch_model(candidate, self.cfg.context_window)?;
+                    if !supports_reasoning_effort(candidate) {
+                        self.harness.set_reasoning_effort(ReasoningEffort::Default);
+                    }
+                    // 清空缓存的 Provider，使下一次请求立即切换至新模型（保留历史与累计费用）。
+                    self.provider = None;
+                }
+                Ok(true)
+            }
+            "thought_level" => {
+                if !supports_reasoning_effort(&self.cfg.model) {
+                    return if strict {
+                        Err(format!(
+                            "model `{}` does not support `thought_level`",
+                            self.cfg.model
+                        ))
+                    } else {
+                        Ok(false)
+                    };
+                }
+                let effort = match ReasoningEffort::parse_name(value) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        return if strict { Err(err) } else { Ok(false) };
+                    }
+                };
+                self.harness.set_reasoning_effort(effort);
+                Ok(true)
+            }
+            other => {
+                if strict {
+                    Err(format!("unknown configId `{other}`"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    fn save_snapshot(&self) {
+        let Ok(path) = session_snapshot_path(&self.cfg.workspace, &self.session_id) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let snap = PersistedAcpSession {
+            schema_version: ACP_SNAPSHOT_SCHEMA_VERSION,
+            session_id: self.session_id.clone(),
+            workspace: self.cfg.workspace.display().to_string(),
+            model: self.cfg.model.clone(),
+            provider: self.cfg.provider,
+            meter: self.meter.snapshot(),
+            harness: self.harness.snapshot(),
+        };
+        if let Ok(encoded) = serde_json::to_string_pretty(&snap) {
+            let tmp_path = path.with_extension("acp.json.tmp");
+            if fs::write(&tmp_path, encoded.as_bytes()).is_ok()
+                && fs::rename(&tmp_path, &path).is_err()
+            {
+                let _ = fs::write(&path, encoded.as_bytes());
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
 }
 
 struct AcpDispatcher<W: Write + Send + 'static> {
@@ -454,6 +612,28 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
                     return;
                 }
                 self.handle_session_new(id, params, diag_out);
+            }
+            "session/load" => {
+                if !self.initialized {
+                    self.send_error(
+                        id,
+                        ERR_INVALID_REQUEST,
+                        "agent not initialized: call `initialize` first".to_string(),
+                    );
+                    return;
+                }
+                self.handle_session_load(id, params, diag_out);
+            }
+            "session/set_config_option" => {
+                if !self.initialized {
+                    self.send_error(
+                        id,
+                        ERR_INVALID_REQUEST,
+                        "agent not initialized: call `initialize` first".to_string(),
+                    );
+                    return;
+                }
+                self.handle_set_config_option(id, params);
             }
             "session/prompt" => {
                 if !self.initialized {
@@ -496,7 +676,7 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             json!({
                 "protocolVersion": ACP_PROTOCOL_VERSION,
                 "agentCapabilities": {
-                    "loadSession": false,
+                    "loadSession": true,
                     "promptCapabilities": {
                         "image": false,
                         "audio": false,
@@ -506,7 +686,9 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
                         "http": false,
                         "sse": false
                     },
-                    "sessionCapabilities": {}
+                    "sessionCapabilities": {
+                        "options": {}
+                    }
                 },
                 "agentInfo": {
                     "name": "freehand-box",
@@ -537,16 +719,21 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             return;
         }
 
-        if let Some(servers) = params.get("mcpServers") {
-            if !servers.is_array() && !servers.is_null() {
-                self.send_error(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "`mcpServers` must be an array when provided".to_string(),
-                );
+        let (mcp_specs, mcp_pre_rejected) = match parse_acp_mcp_servers(params.get("mcpServers")) {
+            Ok(res) => res,
+            Err(err) => {
+                self.send_error(id, ERR_INVALID_PARAMS, err);
                 return;
             }
-        }
+        };
+
+        let initial_opts = match parse_initial_config_options(params.get("configOptions")) {
+            Ok(v) => v,
+            Err(err) => {
+                self.send_error(id, ERR_INVALID_PARAMS, err);
+                return;
+            }
+        };
 
         let mut overrides = self.base_overrides.clone();
         overrides.workspace = Some(PathBuf::from(cwd_path));
@@ -559,33 +746,322 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             }
         };
 
-        let runner = match self.factory.create_runner(&cfg) {
-            Ok(r) => r,
-            Err(err) => {
-                self.send_error(id, ERR_INTERNAL_ERROR, err);
+        let session_id = format!("sess_{}_{}", std::process::id(), self.next_session_num);
+        self.next_session_num += 1;
+
+        let mut session = match self.build_session_state(
+            session_id.clone(),
+            cfg,
+            &mcp_specs,
+            mcp_pre_rejected,
+            diag_out,
+        ) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                self.send_error(id, code, msg);
                 return;
             }
         };
-        let shell_label = runner.shell().kind.label().to_string();
 
-        let jail = match WorkspaceJail::new(
-            &cfg.workspace,
-            &cfg.extra_read_roots,
-            &cfg.extra_secret_patterns,
-        ) {
-            Ok(j) => j,
+        for (cid, val) in initial_opts {
+            let _ = session.apply_config_option(&cid, &val, false);
+        }
+        session.save_snapshot();
+
+        let config_options = session.config_options_json();
+        let meta = mcp_meta_json(&session.mcp);
+
+        let _ = writeln!(
+            diag_out,
+            "[freehand-box acp] created {session_id} workspace={} model={} mode={:?} read_roots={} mcp_connected={} mcp_rejected={}",
+            session.cfg.workspace.display(),
+            session.cfg.model,
+            session.cfg.approval_mode,
+            session.cfg.extra_read_roots.len(),
+            session.mcp.connected_server_count(),
+            session.mcp.rejected.len(),
+        );
+        let _ = diag_out.flush();
+
+        self.sessions.insert(session_id.clone(), session);
+
+        let mut resp = json!({
+            "sessionId": session_id,
+            "configOptions": config_options,
+        });
+        if let Some(m) = meta {
+            resp["_meta"] = m;
+        }
+        self.send_result(id, resp);
+    }
+
+    fn handle_session_load<E: Write>(&mut self, id: Value, params: Value, diag_out: &mut E) {
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "`session/load` requires string `sessionId`".to_string(),
+            );
+            return;
+        };
+        if !is_valid_session_id(session_id) {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                format!("invalid sessionId `{session_id}`"),
+            );
+            return;
+        }
+
+        let Some(cwd_raw) = params.get("cwd").and_then(Value::as_str) else {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "`session/load` requires absolute string `cwd`".to_string(),
+            );
+            return;
+        };
+        let cwd_path = Path::new(cwd_raw);
+        if cwd_raw.trim().is_empty() || !cwd_path.is_absolute() {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                format!("`cwd` must be an absolute path, got `{cwd_raw}`"),
+            );
+            return;
+        }
+
+        let (mcp_specs, mcp_pre_rejected) = match parse_acp_mcp_servers(params.get("mcpServers")) {
+            Ok(res) => res,
             Err(err) => {
                 self.send_error(id, ERR_INVALID_PARAMS, err);
                 return;
             }
         };
-        let hook = match build_hook(&cfg.hook) {
-            Ok(h) => h,
+
+        let initial_opts = match parse_initial_config_options(params.get("configOptions")) {
+            Ok(v) => v,
+            Err(err) => {
+                self.send_error(id, ERR_INVALID_PARAMS, err);
+                return;
+            }
+        };
+
+        let mut overrides = self.base_overrides.clone();
+        overrides.workspace = Some(PathBuf::from(cwd_path));
+        let mut cfg = match RuntimeConfig::load(overrides) {
+            Ok(c) => c,
             Err(err) => {
                 self.send_error(id, ERR_INVALID_PARAMS, err.to_string());
                 return;
             }
         };
+
+        let snap_path = match session_snapshot_path(&cfg.workspace, session_id) {
+            Ok(p) => p,
+            Err(err) => {
+                self.send_error(id, ERR_INVALID_PARAMS, err);
+                return;
+            }
+        };
+        if !snap_path.exists() {
+            self.send_error(
+                id,
+                ERR_RESOURCE_NOT_FOUND,
+                format!(
+                    "saved session `{session_id}` not found in workspace `{}`",
+                    cfg.workspace.display()
+                ),
+            );
+            return;
+        }
+
+        let raw_snap = match fs::read_to_string(&snap_path) {
+            Ok(s) => s,
+            Err(err) => {
+                self.send_error(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    format!("failed to read saved session `{session_id}`: {err}"),
+                );
+                return;
+            }
+        };
+        let persisted: PersistedAcpSession = match serde_json::from_str(&raw_snap) {
+            Ok(s) => s,
+            Err(err) => {
+                self.send_error(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    format!("corrupted session snapshot `{session_id}` (fail-closed): {err}"),
+                );
+                return;
+            }
+        };
+        if persisted.schema_version != ACP_SNAPSHOT_SCHEMA_VERSION
+            || persisted.session_id != session_id
+        {
+            self.send_error(
+                id,
+                ERR_INTERNAL_ERROR,
+                format!("incompatible session snapshot metadata for `{session_id}`"),
+            );
+            return;
+        }
+
+        // 严格校验工作区一致（防止跨目录错误加载历史）
+        let stored_canon = fs::canonicalize(&persisted.workspace);
+        let current_canon = fs::canonicalize(&cfg.workspace);
+        match (stored_canon, current_canon) {
+            (Ok(a), Ok(b)) if a == b => {}
+            _ => {
+                self.send_error(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    format!(
+                        "saved session `{session_id}` belongs to workspace `{}`, not `{}`",
+                        persisted.workspace,
+                        cfg.workspace.display()
+                    ),
+                );
+                return;
+            }
+        }
+
+        cfg.model = persisted.model.clone();
+        if cfg.base_url.is_none() {
+            cfg.provider = persisted.provider;
+        }
+
+        let mut session = match self.build_session_state(
+            session_id.to_string(),
+            cfg,
+            &mcp_specs,
+            mcp_pre_rejected,
+            diag_out,
+        ) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                self.send_error(id, code, msg);
+                return;
+            }
+        };
+
+        session.meter.restore_snapshot(persisted.meter);
+        session.harness.restore_snapshot(persisted.harness);
+
+        for (cid, val) in initial_opts {
+            let _ = session.apply_config_option(&cid, &val, false);
+        }
+
+        // ACP 规范要求：在返回 `LoadSessionResponse` 之前通过 `session/update` 回放历史对话与用量。
+        replay_session_history(&self.writer, session_id, &session);
+        session.save_snapshot();
+
+        let config_options = session.config_options_json();
+        let meta = mcp_meta_json(&session.mcp);
+
+        let _ = writeln!(
+            diag_out,
+            "[freehand-box acp] loaded {session_id} workspace={} model={} turns={} msgs={}",
+            session.cfg.workspace.display(),
+            session.cfg.model,
+            session.meter.turns(),
+            session.harness.messages().len(),
+        );
+        let _ = diag_out.flush();
+
+        self.sessions.insert(session_id.to_string(), session);
+
+        let mut resp = json!({
+            "configOptions": config_options,
+        });
+        if let Some(m) = meta {
+            resp["_meta"] = m;
+        }
+        self.send_result(id, resp);
+    }
+
+    fn handle_set_config_option(&mut self, id: Value, params: Value) {
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "`session/set_config_option` requires string `sessionId`".to_string(),
+            );
+            return;
+        };
+        let Some(config_id) = params.get("configId").and_then(Value::as_str) else {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "`session/set_config_option` requires string `configId`".to_string(),
+            );
+            return;
+        };
+        let Some(value) = params.get("value").and_then(Value::as_str) else {
+            self.send_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "`session/set_config_option` requires string `value`".to_string(),
+            );
+            return;
+        };
+
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            self.send_error(
+                id,
+                ERR_RESOURCE_NOT_FOUND,
+                format!("unknown sessionId: `{session_id}`"),
+            );
+            return;
+        };
+
+        if let Err(err) = session.apply_config_option(config_id, value, true) {
+            self.send_error(id, ERR_INVALID_PARAMS, err);
+            return;
+        }
+
+        session.save_snapshot();
+        let config_options = session.config_options_json();
+        let _ = write_json_line(
+            &self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": config_options
+                    }
+                }
+            }),
+        );
+        self.send_result(id, json!({ "configOptions": config_options }));
+    }
+
+    fn build_session_state<E: Write>(
+        &self,
+        session_id: String,
+        cfg: RuntimeConfig,
+        mcp_specs: &[crate::mcp::McpServerSpec],
+        mcp_pre_rejected: Vec<McpRejectedServer>,
+        diag_out: &mut E,
+    ) -> Result<AcpSessionState, (i32, String)> {
+        let runner = self
+            .factory
+            .create_runner(&cfg)
+            .map_err(|err| (ERR_INTERNAL_ERROR, err))?;
+        let shell_label = runner.shell().kind.label().to_string();
+
+        let jail = WorkspaceJail::new(
+            &cfg.workspace,
+            &cfg.extra_read_roots,
+            &cfg.extra_secret_patterns,
+        )
+        .map_err(|err| (ERR_INVALID_PARAMS, err))?;
+        let hook = build_hook(&cfg.hook).map_err(|err| (ERR_INVALID_PARAMS, err.to_string()))?;
         let sandbox = SandboxEngine::new(
             jail,
             cfg.extra_blocked_commands.clone(),
@@ -593,22 +1069,10 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             hook,
         );
 
-        let meter = match BudgetMeter::new(&cfg.model, cfg.max_cost_usd, cfg.context_window) {
-            Ok(m) => m,
-            Err(err) => {
-                self.send_error(id, ERR_INVALID_PARAMS, err);
-                return;
-            }
-        };
+        let meter = BudgetMeter::new(&cfg.model, cfg.max_cost_usd, cfg.context_window)
+            .map_err(|err| (ERR_INVALID_PARAMS, err))?;
 
-        let mut audit = match open_session_audit(&cfg) {
-            Ok(a) => a,
-            Err(err) => {
-                self.send_error(id, ERR_INTERNAL_ERROR, err);
-                return;
-            }
-        };
-
+        let mut audit = open_session_audit(&cfg).map_err(|err| (ERR_INTERNAL_ERROR, err))?;
         if let Some(ref mut w) = audit {
             let _ = w.record(AuditEvent::SessionStart {
                 workspace: cfg.workspace.display().to_string(),
@@ -619,6 +1083,22 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
                 os_sandbox: cfg.os_sandbox.as_str().to_string(),
             });
         }
+
+        let mcp = McpManager::connect_allowlisted(
+            mcp_specs,
+            mcp_pre_rejected,
+            &cfg.mcp_allowlist,
+            &cfg.workspace,
+            cfg.command_timeout,
+        );
+        for rej in &mcp.rejected {
+            let _ = writeln!(
+                diag_out,
+                "[freehand-box acp] rejected MCP server `{}`: {}",
+                rej.name, rej.reason
+            );
+        }
+        let _ = diag_out.flush();
 
         let harness = FreeHandSession::new(
             HarnessOptions {
@@ -635,35 +1115,20 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             cfg.max_cost_usd,
         );
 
-        let session_id = format!("sess_{}_{}", std::process::id(), self.next_session_num);
-        self.next_session_num += 1;
         let control = self.bridge.register_session(&session_id);
 
-        let _ = writeln!(
-            diag_out,
-            "[freehand-box acp] created {session_id} workspace={} model={} mode={:?} read_roots={}",
-            cfg.workspace.display(),
-            cfg.model,
-            cfg.approval_mode,
-            cfg.extra_read_roots.len()
-        );
-        let _ = diag_out.flush();
-
-        self.sessions.insert(
-            session_id.clone(),
-            AcpSessionState {
-                cfg,
-                sandbox,
-                runner,
-                provider: None,
-                meter,
-                audit,
-                harness,
-                control,
-            },
-        );
-
-        self.send_result(id, json!({ "sessionId": session_id }));
+        Ok(AcpSessionState {
+            session_id,
+            cfg,
+            sandbox,
+            runner,
+            provider: None,
+            meter,
+            audit,
+            harness,
+            mcp,
+            control,
+        })
     }
 
     fn handle_session_prompt<E: Write>(
@@ -761,7 +1226,7 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
         };
 
         let provider = session.provider.as_deref().expect("provider initialized");
-        let run_result = session.harness.run_prompt_with_observer(
+        let run_result = session.harness.run_prompt_with_mcp(
             &user_prompt,
             provider,
             &session.sandbox,
@@ -771,8 +1236,10 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             diag_out,
             session.audit.as_mut(),
             &mut observer,
+            &mut session.mcp,
             Some(Arc::clone(&session.control.active_cancel)),
         );
+        session.save_snapshot();
 
         match run_result {
             Ok(outcome) => {
@@ -925,6 +1392,49 @@ impl<W: Write + Send + 'static> HarnessObserver for AcpObserver<W> {
             "content": {
                 "type": "text",
                 "text": text
+            }
+        }));
+    }
+
+    fn on_thought_summary(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.emit_update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": text
+            }
+        }));
+    }
+
+    fn on_usage_update(&mut self, snap: &TurnUsageSnapshot) {
+        self.emit_update(json!({
+            "sessionUpdate": "usage_update",
+            "used": snap.context_used,
+            "size": snap.context_size,
+            "cost": {
+                "amount": snap.total_cost_usd,
+                "currency": "USD"
+            },
+            "_meta": {
+                "freehandBox": {
+                    "contextTokensSource": if snap.context_estimated { "estimated" } else { "reported" },
+                    "requestUsage": {
+                        "inputTokens": snap.request_usage.input_tokens,
+                        "cachedInputTokens": snap.request_usage.cached_input_tokens,
+                        "outputTokens": snap.request_usage.output_tokens,
+                        "source": if snap.request_usage_reported { "reported" } else { "unavailable" }
+                    },
+                    "cumulativeTokens": {
+                        "inputTokens": snap.cumulative_input_tokens,
+                        "cachedInputTokens": snap.cumulative_cached_input_tokens,
+                        "outputTokens": snap.cumulative_output_tokens
+                    },
+                    "turnCostUsd": snap.turn_cost_usd,
+                    "maxCostUsd": snap.max_cost_usd
+                }
             }
         }));
     }
@@ -1170,6 +1680,211 @@ fn extract_prompt_text(blocks: &[Value]) -> Result<String, String> {
         return Err("`prompt` produced empty text".to_string());
     }
     Ok(joined)
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn session_snapshot_path(workspace: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid sessionId `{session_id}`"));
+    }
+    Ok(workspace
+        .join(".freehand-box")
+        .join("sessions")
+        .join(format!("{session_id}.acp.json")))
+}
+
+fn build_model_names(cfg: &RuntimeConfig) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !models.iter().any(|m: &String| m == trimmed) {
+            models.push(trimmed.to_string());
+        }
+    };
+
+    push_unique(&cfg.model);
+    for custom in &cfg.available_models {
+        push_unique(custom);
+    }
+
+    let defaults: &[&str] = match cfg.provider {
+        ProviderKind::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+        ProviderKind::OpenAi => &["gpt-4.1", "gpt-4.1-mini", "o4-mini", "o3"],
+        ProviderKind::Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
+        ProviderKind::OpenRouter => &[
+            "anthropic/claude-sonnet-4-5",
+            "openai/gpt-4.1",
+            "openai/o4-mini",
+            "google/gemini-2.5-pro",
+        ],
+        ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::OpenAiCompatible => &[],
+    };
+    for name in defaults {
+        push_unique(name);
+    }
+    models
+}
+
+fn build_model_select_options(cfg: &RuntimeConfig) -> Vec<Value> {
+    build_model_names(cfg)
+        .into_iter()
+        .map(|m| json!({ "value": m, "name": m }))
+        .collect()
+}
+
+fn parse_initial_config_options(raw: Option<&Value>) -> Result<Vec<(String, String)>, String> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("`configOptions` must be an array when provided".to_string());
+    };
+
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(config_id) = entry.get("configId").and_then(Value::as_str) else {
+            return Err("each `configOptions` entry requires string `configId`".to_string());
+        };
+        if !seen.insert(config_id.to_string()) {
+            return Err(format!(
+                "duplicate `configId` in `configOptions`: `{config_id}`"
+            ));
+        }
+        let Some(value) = entry.get("value").and_then(Value::as_str) else {
+            return Err(format!(
+                "`configOptions` entry `{config_id}` requires string `value`"
+            ));
+        };
+        parsed.push((config_id.to_string(), value.to_string()));
+    }
+    Ok(parsed)
+}
+
+fn mcp_meta_json(mcp: &McpManager) -> Option<Value> {
+    if mcp.connected_server_count() == 0 && mcp.rejected.is_empty() {
+        return None;
+    }
+    let rejected: Vec<Value> = mcp
+        .rejected
+        .iter()
+        .map(|r| json!({ "name": r.name, "reason": r.reason }))
+        .collect();
+    Some(json!({
+        "freehandBox": {
+            "mcpConnected": mcp.connected_server_count(),
+            "mcpRejected": rejected,
+        }
+    }))
+}
+
+fn replay_session_history<W: Write + Send + 'static>(
+    writer: &Arc<Mutex<W>>,
+    session_id: &str,
+    session: &AcpSessionState,
+) {
+    let emit = |update: Value| {
+        let _ = write_json_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    };
+
+    for msg in session.harness.messages() {
+        match msg.role {
+            MessageRole::User => {
+                if !msg.content.is_empty() {
+                    emit(json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "content": { "type": "text", "text": msg.content }
+                    }));
+                }
+            }
+            MessageRole::Assistant => {
+                if !msg.content.is_empty() {
+                    emit(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": msg.content }
+                    }));
+                }
+                for tc in &msg.tool_calls {
+                    let raw_input: Value = serde_json::from_str(&tc.arguments_json)
+                        .unwrap_or_else(|_| json!({ "raw": tc.arguments_json }));
+                    let title = if tc.name == "shell" {
+                        format!(
+                            "$ {}",
+                            raw_input
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("shell")
+                        )
+                    } else {
+                        tc.name.clone()
+                    };
+                    let kind = match tc.name.as_str() {
+                        "shell" => "execute",
+                        "manage_context" => "think",
+                        _ => "other",
+                    };
+                    emit(json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc.id,
+                        "title": title,
+                        "name": tc.name,
+                        "kind": kind,
+                        "status": "pending",
+                        "rawInput": raw_input
+                    }));
+                }
+            }
+            MessageRole::Tool => {
+                if let Some(call_id) = msg.tool_call_id.as_deref() {
+                    let failed = msg.content.starts_with("[SANDBOX DENIED")
+                        || msg.content.starts_with("[TOOL ERROR")
+                        || msg.content.starts_with("[MCP ERROR")
+                        || msg.content.starts_with("[CANCELLED");
+                    emit(json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                        "status": if failed { "failed" } else { "completed" },
+                        "content": [{
+                            "type": "content",
+                            "content": { "type": "text", "text": msg.content }
+                        }]
+                    }));
+                }
+            }
+        }
+    }
+
+    if session.meter.turns() > 0 {
+        emit(json!({
+            "sessionUpdate": "usage_update",
+            "used": session.meter.current_context_tokens(),
+            "size": session.meter.context_window(),
+            "cost": {
+                "amount": session.meter.spent_usd(),
+                "currency": "USD"
+            }
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -1454,6 +2169,7 @@ mod tests {
                 // Turn 1, Step 1: 读取 extra_read_roots（合法）+ 尝试向 extra_read_roots 写入（必须被拒）
                 ChatResponse {
                     text: "Checking approved docs.".to_string(),
+                    reasoning_summary: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "tc_read".to_string(),
@@ -1476,6 +2192,7 @@ mod tests {
                 // Turn 1, Step 2: 总结读结果与写拒绝
                 ChatResponse {
                     text: "Read approved doc; write was denied by sandbox.".to_string(),
+                    reasoning_summary: None,
                     tool_calls: Vec::new(),
                     usage: TokenUsage {
                         input_tokens: 180,
@@ -1487,6 +2204,7 @@ mod tests {
                 // Turn 2: 同一会话连续多轮追问
                 ChatResponse {
                     text: "Follow-up answered from session history.".to_string(),
+                    reasoning_summary: None,
                     tool_calls: Vec::new(),
                     usage: TokenUsage {
                         input_tokens: 220,
@@ -1648,6 +2366,7 @@ mod tests {
                 // Prompt 1: 发起会被 `session/cancel` 中断的长耗时命令
                 ChatResponse {
                     text: String::new(),
+                    reasoning_summary: None,
                     tool_calls: vec![ToolCall {
                         id: "tc_slow".to_string(),
                         name: "shell".to_string(),
@@ -1659,6 +2378,7 @@ mod tests {
                 // Prompt 2: 同一会话取消后仍可继续，触发交互式 `session/request_permission`
                 ChatResponse {
                     text: String::new(),
+                    reasoning_summary: None,
                     tool_calls: vec![ToolCall {
                         id: "tc_perm".to_string(),
                         name: "shell".to_string(),
@@ -1672,6 +2392,7 @@ mod tests {
                 },
                 ChatResponse {
                     text: "Denied risky read safely.".to_string(),
+                    reasoning_summary: None,
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     stop_reason: Some("end_turn".to_string()),
@@ -1883,5 +2604,401 @@ mod tests {
             find_id(json!(7))["result"]["_meta"]["freehandBox"]["budgetExceeded"],
             true
         );
+    }
+
+    #[test]
+    fn acp_supports_usage_update_thought_summary_config_options_session_load_and_mcp_reject() {
+        let dirs = TestDirs::create();
+        fs::write(
+            dirs.workspace.join(".freehand-box.toml"),
+            "available_models = [\"claude-sonnet-4-5\", \"gpt-4.1\"]\naudit_enabled = false\n",
+        )
+        .unwrap();
+
+        struct RecordingProvider {
+            model: String,
+            responses: Arc<Mutex<VecDeque<ChatResponse>>>,
+            seen: Arc<Mutex<Vec<(String, ReasoningEffort, usize)>>>,
+        }
+
+        impl ModelProvider for RecordingProvider {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            fn model(&self) -> &str {
+                &self.model
+            }
+
+            fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+                self.seen.lock().unwrap().push((
+                    self.model.clone(),
+                    req.reasoning_effort,
+                    req.messages.len(),
+                ));
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| ProviderError::Transport("no response left".to_string()))
+            }
+        }
+
+        struct RecordingFactory {
+            responses: Arc<Mutex<VecDeque<ChatResponse>>>,
+            seen: Arc<Mutex<Vec<(String, ReasoningEffort, usize)>>>,
+            executed: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl AcpRuntimeFactory for RecordingFactory {
+            fn create_runner(&self, _cfg: &RuntimeConfig) -> Result<Box<dyn ShellRunner>, String> {
+                Ok(Box::new(MockShellRunner::fast(Arc::clone(&self.executed))))
+            }
+
+            fn create_provider(
+                &self,
+                cfg: &RuntimeConfig,
+            ) -> Result<Box<dyn ModelProvider>, ProviderError> {
+                Ok(Box::new(RecordingProvider {
+                    model: cfg.model.clone(),
+                    responses: Arc::clone(&self.responses),
+                    seen: Arc::clone(&self.seen),
+                }))
+            }
+        }
+
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            ChatResponse {
+                text: "First answer.".to_string(),
+                reasoning_summary: Some("Verified workspace files.".to_string()),
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 1_000,
+                    cached_input_tokens: 200,
+                    output_tokens: 100,
+                },
+                stop_reason: Some("end_turn".to_string()),
+            },
+            ChatResponse {
+                text: "Second answer on switched model.".to_string(),
+                reasoning_summary: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 1_500,
+                    cached_input_tokens: 0,
+                    output_tokens: 80,
+                },
+                stop_reason: Some("end_turn".to_string()),
+            },
+            ChatResponse {
+                text: "Resumed after restart.".to_string(),
+                reasoning_summary: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 1_800,
+                    cached_input_tokens: 0,
+                    output_tokens: 60,
+                },
+                stop_reason: Some("end_turn".to_string()),
+            },
+        ])));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let factory = Arc::new(RecordingFactory {
+            responses: Arc::clone(&responses),
+            seen: Arc::clone(&seen),
+            executed: Arc::clone(&executed),
+        });
+
+        let run_session_client = |f: Arc<RecordingFactory>| {
+            let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+            let (out_tx, out_rx) = mpsc::channel::<String>();
+            let server = thread::spawn(move || {
+                let mut diag = Vec::new();
+                serve_stream(
+                    ChannelReader::new(in_rx),
+                    ChannelWriter::new(out_tx),
+                    &mut diag,
+                    ConfigOverrides {
+                        approval_mode: Some(ApprovalMode::DenyAll),
+                        audit_enabled: Some(false),
+                        ..Default::default()
+                    },
+                    f,
+                )
+                .unwrap();
+            });
+            (in_tx, out_rx, server)
+        };
+
+        let send_msg = |tx: &mpsc::Sender<Vec<u8>>, v: Value| {
+            let mut line = serde_json::to_string(&v).unwrap();
+            line.push('\n');
+            tx.send(line.into_bytes()).unwrap();
+        };
+
+        // 进程 1：建会话 + 拒绝未授权 MCP + 摘要/用量通知 + 切换推理强度与模型
+        let (in1, out1, srv1) = run_session_client(Arc::clone(&factory));
+        send_msg(
+            &in1,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }),
+        );
+        let init: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": dirs.workspace.to_string_lossy(),
+                    "mcpServers": [{
+                        "name": "untrusted",
+                        "command": "cmd.exe",
+                        "args": [],
+                        "env": []
+                    }]
+                }
+            }),
+        );
+        let new_resp: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            new_resp["result"]["_meta"]["freehandBox"]["mcpConnected"],
+            0
+        );
+        assert_eq!(
+            new_resp["result"]["_meta"]["freehandBox"]["mcpRejected"][0]["name"],
+            "untrusted"
+        );
+        // claude-sonnet-4-5 支持 thought_level，且初始默认为 default
+        let cfg_opts = new_resp["result"]["configOptions"].as_array().unwrap();
+        assert!(cfg_opts
+            .iter()
+            .any(|o| o["id"] == "model" && o["currentValue"] == "claude-sonnet-4-5"));
+        assert!(cfg_opts
+            .iter()
+            .any(|o| o["id"] == "thought_level" && o["currentValue"] == "default"));
+
+        // 设置 thought_level = high
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": session_id, "configId": "thought_level", "value": "high" }
+            }),
+        );
+        let cfg_notif: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        assert_eq!(
+            cfg_notif["params"]["update"]["sessionUpdate"],
+            "config_option_update"
+        );
+        let cfg_resp: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        assert_eq!(cfg_resp["id"], 3);
+
+        // Turn 1: 应收到 agent_thought_chunk + usage_update + agent_message_chunk
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }
+            }),
+        );
+        let mut updates1 = Vec::new();
+        let resp1 = loop {
+            let msg: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(4)) {
+                break msg;
+            }
+            updates1.push(msg["params"]["update"].clone());
+        };
+        assert_eq!(resp1["result"]["stopReason"], "end_turn");
+        assert!(updates1.iter().any(|u| {
+            u["sessionUpdate"] == "agent_thought_chunk"
+                && u["content"]["text"] == "Verified workspace files."
+        }));
+        assert!(updates1.iter().any(|u| {
+            u["sessionUpdate"] == "usage_update"
+                && u["used"] == 1300
+                && u["size"] == 200_000
+                && u["cost"]["currency"] == "USD"
+                && u["_meta"]["freehandBox"]["contextTokensSource"] == "reported"
+                && u["_meta"]["freehandBox"]["requestUsage"]["inputTokens"] == 1000
+        }));
+        let cost_after_turn1 = resp1["result"]["_meta"]["freehandBox"]["spentUsd"]
+            .as_f64()
+            .unwrap();
+        assert!(cost_after_turn1 > 0.0);
+
+        // 切换到不支持 thought_level 的 gpt-4.1：保留历史与累计费用，并隐藏 thought_level
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/set_config_option",
+                "params": { "sessionId": session_id, "configId": "model", "value": "gpt-4.1" }
+            }),
+        );
+        let _ = out1.recv().unwrap(); // config_option_update
+        let switch_resp: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        let opts_after_switch = switch_resp["result"]["configOptions"].as_array().unwrap();
+        assert!(opts_after_switch
+            .iter()
+            .any(|o| o["id"] == "model" && o["currentValue"] == "gpt-4.1"));
+        assert!(!opts_after_switch.iter().any(|o| o["id"] == "thought_level"));
+
+        // 对不支持的模型设置 thought_level 必须拒绝
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "session/set_config_option",
+                "params": { "sessionId": session_id, "configId": "thought_level", "value": "low" }
+            }),
+        );
+        let err_tl: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+        assert_eq!(err_tl["error"]["code"], ERR_INVALID_PARAMS);
+
+        // Turn 2（gpt-4.1，无 summary -> 不得发出 agent_thought_chunk，且累计费用递增）
+        send_msg(
+            &in1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "Second" }] }
+            }),
+        );
+        let mut updates2 = Vec::new();
+        let resp2 = loop {
+            let msg: Value = serde_json::from_str(&out1.recv().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(7)) {
+                break msg;
+            }
+            updates2.push(msg["params"]["update"].clone());
+        };
+        assert!(!updates2
+            .iter()
+            .any(|u| u["sessionUpdate"] == "agent_thought_chunk"));
+        let cost_after_turn2 = resp2["result"]["_meta"]["freehandBox"]["spentUsd"]
+            .as_f64()
+            .unwrap();
+        assert!(cost_after_turn2 > cost_after_turn1);
+
+        drop(in1);
+        srv1.join().unwrap();
+
+        // 进程 2（模拟重启）：缺失会话报错 -32002；正确 cwd 通过 session/load 回放历史并续聊
+        let (in2, out2, srv2) = run_session_client(Arc::clone(&factory));
+        send_msg(
+            &in2,
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": { "protocolVersion": 1 } }),
+        );
+        let _ = out2.recv().unwrap();
+
+        // 缺失历史不得静默重建空会话
+        send_msg(
+            &in2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/load",
+                "params": {
+                    "sessionId": "sess_nonexistent",
+                    "cwd": dirs.workspace.to_string_lossy(),
+                    "mcpServers": []
+                }
+            }),
+        );
+        let missing_resp: Value = serde_json::from_str(&out2.recv().unwrap()).unwrap();
+        assert_eq!(missing_resp["error"]["code"], ERR_RESOURCE_NOT_FOUND);
+
+        // 在正确工作区加载已保存会话 -> 先回放历史再返回 LoadSessionResponse
+        send_msg(
+            &in2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "session/load",
+                "params": {
+                    "sessionId": session_id,
+                    "cwd": dirs.workspace.to_string_lossy(),
+                    "mcpServers": []
+                }
+            }),
+        );
+        let mut replayed = Vec::new();
+        let load_resp = loop {
+            let msg: Value = serde_json::from_str(&out2.recv().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(12)) {
+                break msg;
+            }
+            assert_eq!(msg["method"], "session/update");
+            replayed.push(msg["params"]["update"].clone());
+        };
+        assert!(
+            replayed
+                .iter()
+                .any(|u| u["sessionUpdate"] == "user_message_chunk"
+                    && u["content"]["text"] == "Hello")
+        );
+        assert!(replayed.iter().any(|u| {
+            u["sessionUpdate"] == "agent_message_chunk"
+                && u["content"]["text"] == "Second answer on switched model."
+        }));
+        assert!(replayed
+            .iter()
+            .any(|u| u["sessionUpdate"] == "usage_update"));
+        assert!(load_resp["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "model" && o["currentValue"] == "gpt-4.1"));
+
+        // 重启后继续 Turn 3：验证保留前 2 轮共 4 条历史消息 + 新用户消息 = 5 条，且费用继续累加
+        send_msg(
+            &in2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "session/prompt",
+                "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "Third" }] }
+            }),
+        );
+        let resp3 = loop {
+            let msg: Value = serde_json::from_str(&out2.recv().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(13)) {
+                break msg;
+            }
+        };
+        assert_eq!(resp3["result"]["stopReason"], "end_turn");
+        let cost_after_turn3 = resp3["result"]["_meta"]["freehandBox"]["spentUsd"]
+            .as_f64()
+            .unwrap();
+        assert!(cost_after_turn3 > cost_after_turn2);
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("claude-sonnet-4-5".to_string(), ReasoningEffort::High, 1),
+                ("gpt-4.1".to_string(), ReasoningEffort::Default, 3),
+                ("gpt-4.1".to_string(), ReasoningEffort::Default, 5),
+            ]
+        );
+
+        drop(in2);
+        srv2.join().unwrap();
     }
 }

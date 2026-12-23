@@ -10,7 +10,8 @@ use freehand_box::audit::{
     list_session_digests, load_audit_records, render_replay, AuditEvent, AuditWriter,
 };
 use freehand_box::config::{
-    ApprovalMode, ConfigOverrides, HookConfig, ProviderKind, RuntimeConfig, DEFAULT_HOOK_TIMEOUT_MS,
+    ApprovalMode, ConfigOverrides, HookConfig, McpAllowEntry, ProviderKind, RuntimeConfig,
+    DEFAULT_HOOK_TIMEOUT_MS,
 };
 use freehand_box::harness::{FreeHandSession, HarnessError, HarnessOptions, StopReason};
 use freehand_box::hook::build_hook;
@@ -102,6 +103,7 @@ struct CliOptions {
     os_sandbox: Option<OsSandboxMode>,
     audit_enabled: Option<bool>,
     audit_log_path: Option<PathBuf>,
+    mcp_allowlist: Vec<McpAllowEntry>,
     non_interactive: bool,
     no_color: bool,
     hook_preset: Option<String>,
@@ -156,6 +158,7 @@ impl CliOptions {
             os_sandbox: self.os_sandbox,
             audit_enabled: self.audit_enabled,
             audit_log_path: self.audit_log_path,
+            mcp_allowlist: self.mcp_allowlist,
             hook,
         })
     }
@@ -535,6 +538,26 @@ fn parse_common_option(
         "--no-audit" => {
             opts.audit_enabled = Some(false);
             Ok(Some(1))
+        }
+        "--allow-mcp" => {
+            let raw = require_value(args, idx, flag)?;
+            let Some((name, command)) = raw.split_once('=') else {
+                return Err(format!(
+                    "invalid `{flag}` value `{raw}` (expected `<NAME>=<COMMAND>`)"
+                ));
+            };
+            let name = name.trim();
+            let command = command.trim();
+            if name.is_empty() || command.is_empty() {
+                return Err(format!(
+                    "invalid `{flag}` value `{raw}` (expected non-empty `<NAME>=<COMMAND>`)"
+                ));
+            }
+            opts.mcp_allowlist.push(McpAllowEntry {
+                name: name.to_string(),
+                command: command.to_string(),
+            });
+            Ok(Some(2))
         }
         "--hook-preset" => {
             opts.hook_preset = Some(require_value(args, idx, flag)?.to_string());
@@ -1158,6 +1181,7 @@ OPTIONS:
       --os-sandbox <MODE>      OS kernel hardening: auto (default) | strict | off
       --audit-log <PATH>       Write JSONL session audit events to explicit path
       --no-audit               Disable JSONL audit log recording
+      --allow-mcp <NAME=CMD>   Allowlist a trusted stdio MCP server for `acp` (repeatable)
       --hook-preset <NAME>     One-line guard preset (`hookwall` or `shield-onnx-bi`)
       --hook-cmd <BIN>         External pre-exec JSON hook binary
       --hook-arg <ARG>         Repeatable argument passed to --hook-cmd
@@ -1344,6 +1368,8 @@ mod tests {
             "--non-interactive",
             "--extra-read-root",
             "/approved/docs",
+            "--allow-mcp",
+            "docs=/usr/bin/docs-mcp",
             "--max-cost",
             "0.25",
         ]))
@@ -1356,9 +1382,12 @@ mod tests {
                     non_interactive: true,
                     max_cost_usd: Some(cap),
                     ref extra_read_roots,
+                    ref mcp_allowlist,
                     ..
                 }
-            } if (cap - 0.25).abs() < f64::EPSILON && extra_read_roots == &[PathBuf::from("/approved/docs")]
+            } if (cap - 0.25).abs() < f64::EPSILON
+                && extra_read_roots == &[PathBuf::from("/approved/docs")]
+                && mcp_allowlist == &[McpAllowEntry { name: "docs".to_string(), command: "/usr/bin/docs-mcp".to_string() }]
         ));
     }
 

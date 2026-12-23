@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ureq::Agent;
 
@@ -25,21 +26,22 @@ pub enum WireProtocol {
     GeminiGenerateContent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageRole {
     User,
     Assistant,
     Tool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: MessageRole,
     pub content: String,
@@ -101,17 +103,84 @@ pub struct ToolSpec {
     pub parameters_schema: Value,
 }
 
+/// 推理强度档位；`Default` 表示不向服务商下发推理强度参数，沿用其默认值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(format!(
+                "invalid thought_level `{other}` (expected default, low, medium, or high)"
+            )),
+        }
+    }
+
+    fn thinking_budget_tokens(self) -> Option<u32> {
+        match self {
+            Self::Default => None,
+            Self::Low => Some(1024),
+            Self::Medium => Some(4096),
+            Self::High => Some(8192),
+        }
+    }
+}
+
+/// 仅对明确支持推理强度调节的模型暴露 `thought_level` 选项。
+pub fn supports_reasoning_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("ollama/")
+        || lower.starts_with("ollama:")
+        || lower.starts_with("lmstudio/")
+        || lower.starts_with("local/")
+    {
+        return false;
+    }
+    let stripped = lower.rsplit('/').next().unwrap_or(&lower);
+    stripped.starts_with("o1")
+        || stripped.starts_with("o3")
+        || stripped.starts_with("o4")
+        || stripped.starts_with("gpt-5")
+        || stripped.starts_with("claude-opus-4")
+        || stripped.starts_with("claude-sonnet-4")
+        || stripped.starts_with("claude-3-7-sonnet")
+        || stripped.starts_with("gemini-2.5")
+        || stripped.starts_with("gemini-3")
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub system_prompt: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    pub reasoning_effort: ReasoningEffort,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatResponse {
     pub text: String,
+    pub reasoning_summary: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
     pub stop_reason: Option<String>,
@@ -304,6 +373,7 @@ fn normalize_wire_model(kind: ProviderKind, model: &str) -> String {
 /// 增量只供显示；历史与用量仍以成功返回的完整 ChatResponse 为准。
 pub enum ChatEvent<'a> {
     TextDelta(&'a str),
+    ThoughtSummaryDelta(&'a str),
 }
 
 /// 统一模型调用抽象，便于主循环与单测完全解耦网络。
@@ -484,7 +554,7 @@ impl HttpProvider {
             "{}/models/{}:generateContent",
             self.endpoint.base_url, self.endpoint.wire_model
         );
-        let payload = build_gemini_payload(request);
+        let payload = build_gemini_payload(&self.endpoint.wire_model, request);
 
         let mut headers = Vec::new();
         if let Some(ref key) = self.api_key {
@@ -582,12 +652,20 @@ fn build_openai_payload(model: &str, request: &ChatRequest) -> Value {
         "messages": messages,
     });
 
-    // OpenAI o3/o4 推理系列要求 `max_completion_tokens`，其余兼容 `max_tokens`。
+    // OpenAI o3/o4/gpt-5 推理系列要求 `max_completion_tokens`，其余兼容 `max_tokens`。
     let lower_model = model.to_ascii_lowercase();
-    if lower_model.starts_with("o3") || lower_model.starts_with("o4") {
+    let stripped = lower_model.rsplit('/').next().unwrap_or(&lower_model);
+    if stripped.starts_with("o1")
+        || stripped.starts_with("o3")
+        || stripped.starts_with("o4")
+        || stripped.starts_with("gpt-5")
+    {
         payload["max_completion_tokens"] = json!(request.max_tokens);
     } else {
         payload["max_tokens"] = json!(request.max_tokens);
+    }
+    if request.reasoning_effort != ReasoningEffort::Default && supports_reasoning_effort(model) {
+        payload["reasoning_effort"] = json!(request.reasoning_effort.as_str());
     }
 
     if !request.tools.is_empty() {
@@ -678,8 +756,12 @@ fn parse_openai_response(json: &Value) -> Result<ChatResponse, ProviderError> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
+    // 仅提取服务商明确返回的面向用户的公开推理摘要，忽略原始推理与加密字段。
+    let reasoning_summary = extract_public_reasoning_summary(message.get("reasoning_summary"));
+
     Ok(ChatResponse {
         text,
+        reasoning_summary,
         tool_calls,
         usage: TokenUsage {
             input_tokens: prompt_tokens.saturating_sub(cached_tokens),
@@ -691,6 +773,33 @@ fn parse_openai_response(json: &Value) -> Result<ChatResponse, ProviderError> {
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+fn extract_public_reasoning_summary(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Array(items)) => {
+            let joined: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("summary_text")
+                        || item.get("type").is_none()
+                    {
+                        item.get("text").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|t| !t.trim().is_empty())
+                .collect();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined.join("\n"))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn build_anthropic_payload(model: &str, request: &ChatRequest) -> Value {
@@ -739,11 +848,30 @@ fn build_anthropic_payload(model: &str, request: &ChatRequest) -> Value {
         }
     }
 
+    let mut max_tokens = request.max_tokens;
+    let thinking_budget = if supports_reasoning_effort(model) {
+        request.reasoning_effort.thinking_budget_tokens()
+    } else {
+        None
+    };
+    if let Some(budget) = thinking_budget {
+        // Anthropic 要求开启 extended thinking 时 max_tokens 必须严格大于 budget_tokens。
+        if max_tokens <= budget {
+            max_tokens = budget.saturating_add(1024);
+        }
+    }
+
     let mut payload = json!({
         "model": model,
-        "max_tokens": request.max_tokens,
+        "max_tokens": max_tokens,
         "messages": messages,
     });
+    if let Some(budget) = thinking_budget {
+        payload["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
     if !request.system_prompt.is_empty() {
         payload["system"] = json!(request.system_prompt);
     }
@@ -773,6 +901,7 @@ fn parse_anthropic_response(json: &Value) -> Result<ChatResponse, ProviderError>
         })?;
 
     let mut text_parts = Vec::new();
+    let mut summary_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
     for (idx, block) in blocks.iter().enumerate() {
@@ -780,6 +909,16 @@ fn parse_anthropic_response(json: &Value) -> Result<ChatResponse, ProviderError>
             Some("text") => {
                 if let Some(t) = block.get("text").and_then(Value::as_str) {
                     text_parts.push(t);
+                }
+            }
+            Some("thinking_summary") => {
+                if let Some(s) = block
+                    .get("summary")
+                    .or_else(|| block.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    summary_parts.push(s);
                 }
             }
             Some("tool_use") => {
@@ -822,6 +961,7 @@ fn parse_anthropic_response(json: &Value) -> Result<ChatResponse, ProviderError>
 
     Ok(ChatResponse {
         text: text_parts.join("\n"),
+        reasoning_summary: (!summary_parts.is_empty()).then(|| summary_parts.join("\n")),
         tool_calls,
         usage: TokenUsage {
             input_tokens,
@@ -835,7 +975,7 @@ fn parse_anthropic_response(json: &Value) -> Result<ChatResponse, ProviderError>
     })
 }
 
-fn build_gemini_payload(request: &ChatRequest) -> Value {
+fn build_gemini_payload(model: &str, request: &ChatRequest) -> Value {
     let mut contents = Vec::new();
     let mut i = 0;
 
@@ -884,11 +1024,18 @@ fn build_gemini_payload(request: &ChatRequest) -> Value {
         }
     }
 
+    let mut gen_cfg = json!({
+        "maxOutputTokens": request.max_tokens,
+    });
+    if supports_reasoning_effort(model) {
+        if let Some(budget) = request.reasoning_effort.thinking_budget_tokens() {
+            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
+        }
+    }
+
     let mut payload = json!({
         "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": request.max_tokens,
-        },
+        "generationConfig": gen_cfg,
     });
     if !request.system_prompt.is_empty() {
         payload["systemInstruction"] = json!({
@@ -929,11 +1076,19 @@ fn parse_gemini_response(json: &Value) -> Result<ChatResponse, ProviderError> {
         .unwrap_or_default();
 
     let mut text_parts = Vec::new();
+    let mut summary_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
     for (idx, part) in parts.iter().enumerate() {
+        let is_thought_summary = part.get("thought").and_then(Value::as_bool) == Some(true);
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            text_parts.push(text.to_string());
+            if is_thought_summary {
+                if !text.trim().is_empty() {
+                    summary_parts.push(text.to_string());
+                }
+            } else {
+                text_parts.push(text.to_string());
+            }
         }
         if let Some(fc) = part.get("functionCall") {
             let name = fc
@@ -970,6 +1125,7 @@ fn parse_gemini_response(json: &Value) -> Result<ChatResponse, ProviderError> {
 
     Ok(ChatResponse {
         text: text_parts.join("\n"),
+        reasoning_summary: (!summary_parts.is_empty()).then(|| summary_parts.join("\n")),
         tool_calls,
         usage: TokenUsage {
             input_tokens: prompt.saturating_sub(cached),
@@ -1027,6 +1183,7 @@ mod tests {
                 }),
             }],
             max_tokens: 512,
+            reasoning_effort: ReasoningEffort::Default,
         }
     }
 
@@ -1122,10 +1279,11 @@ mod tests {
             .complete_with_events(
                 &sample_chat_request(),
                 &mut |event| {
-                    let ChatEvent::TextDelta(text) = event;
-                    parts.push(text.to_owned());
-                    if parts.len() == 1 {
-                        tx.send(()).unwrap();
+                    if let ChatEvent::TextDelta(text) = event {
+                        parts.push(text.to_owned());
+                        if parts.len() == 1 {
+                            tx.send(()).unwrap();
+                        }
                     }
                 },
                 None,
@@ -1268,5 +1426,49 @@ mod tests {
             ProviderError::RateLimited { status: 429, .. }
         ));
         let _ = srv.join();
+
+        // 5. 推理强度默认不透传，显式选择后按模型能力下发；公开推理摘要不泄露原始 CoT
+        assert!(supports_reasoning_effort("o4-mini"));
+        assert!(supports_reasoning_effort("claude-sonnet-4-5"));
+        assert!(supports_reasoning_effort("gemini-2.5-pro"));
+        assert!(!supports_reasoning_effort("gpt-4.1"));
+        assert!(!supports_reasoning_effort("ollama/qwen2.5-coder"));
+
+        let mut req = sample_chat_request();
+        assert!(build_openai_payload("o4-mini", &req)
+            .get("reasoning_effort")
+            .is_none());
+        req.reasoning_effort = ReasoningEffort::High;
+        assert_eq!(
+            build_openai_payload("o4-mini", &req)["reasoning_effort"],
+            "high"
+        );
+        assert!(build_openai_payload("gpt-4.1", &req)
+            .get("reasoning_effort")
+            .is_none());
+
+        let raw_only = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "answer", "reasoning_content": "private cot" }
+            }]
+        });
+        assert_eq!(
+            parse_openai_response(&raw_only).unwrap().reasoning_summary,
+            None
+        );
+        let with_summary = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "answer", "reasoning_summary": "Checked workspace." }
+            }]
+        });
+        assert_eq!(
+            parse_openai_response(&with_summary)
+                .unwrap()
+                .reasoning_summary
+                .as_deref(),
+            Some("Checked workspace.")
+        );
     }
 }

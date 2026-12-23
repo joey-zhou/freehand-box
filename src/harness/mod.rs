@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::audit::{preview_output, AuditEvent, AuditWriter};
 use crate::isolation::OsSandboxMode;
-use crate::meter::{BudgetExceeded, BudgetMeter};
+use crate::mcp::{McpToolHost, NoopMcpHost};
+use crate::meter::{BudgetExceeded, BudgetMeter, TokenUsage};
 use crate::provider::{
     estimate_request_tokens, ChatEvent, ChatRequest, Message, MessageRole, ModelProvider,
-    ProviderError, ToolCall, ToolSpec,
+    ProviderError, ReasoningEffort, ToolCall, ToolSpec,
 };
 use crate::pty::{ExecRequest, PtyError, ShellRunner};
 use crate::sandbox::approval::ApprovalGate;
@@ -105,9 +107,27 @@ pub enum StopReason {
     Cancelled,
 }
 
-/// 主循环进度观察者（供 ACP `session/update` 等上层协议实时订阅文本和工具生命周期）。
+/// 单轮调用后的上下文占用与费用快照（区分上下文占用与单次请求 Token，并标注真实上报或估算来源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnUsageSnapshot {
+    pub context_used: usize,
+    pub context_size: usize,
+    pub context_estimated: bool,
+    pub request_usage: TokenUsage,
+    pub request_usage_reported: bool,
+    pub turn_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub max_cost_usd: Option<f64>,
+    pub cumulative_input_tokens: u64,
+    pub cumulative_cached_input_tokens: u64,
+    pub cumulative_output_tokens: u64,
+}
+
+/// 主循环进度观察者（供 ACP `session/update` 等上层协议实时订阅文本、摘要、用量和工具生命周期）。
 pub trait HarnessObserver {
     fn on_assistant_text(&mut self, _text: &str) {}
+    fn on_thought_summary(&mut self, _text: &str) {}
+    fn on_usage_update(&mut self, _usage: &TurnUsageSnapshot) {}
     fn on_tool_start(&mut self, _call_id: &str, _tool_name: &str, _raw_input: &Value) {}
     fn on_tool_in_progress(&mut self, _call_id: &str) {}
     fn on_tool_finished(
@@ -119,6 +139,16 @@ pub trait HarnessObserver {
         _raw_output: &Value,
     ) {
     }
+}
+
+/// 可持久化的主循环会话状态快照（供 ACP `session/load` 恢复历史与推理强度）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSnapshot {
+    pub messages: Vec<Message>,
+    pub reasoning_effort: ReasoningEffort,
+    pub tool_executions: usize,
+    pub sandbox_denials: usize,
+    pub context_prunes: usize,
 }
 
 /// CLI `run` 默认使用的零开销空观察者。
@@ -179,6 +209,7 @@ pub struct FreeHandSession {
     tools: Vec<ToolSpec>,
     messages: Vec<Message>,
     opts: HarnessOptions,
+    reasoning_effort: ReasoningEffort,
     tool_executions: usize,
     sandbox_denials: usize,
     context_prunes: usize,
@@ -197,6 +228,7 @@ impl FreeHandSession {
             tools: freehand_tools(),
             messages: Vec::new(),
             opts,
+            reasoning_effort: ReasoningEffort::Default,
             tool_executions: 0,
             sandbox_denials: 0,
             context_prunes: 0,
@@ -209,6 +241,32 @@ impl FreeHandSession {
 
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning_effort
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.reasoning_effort = effort;
+    }
+
+    pub fn snapshot(&self) -> HarnessSnapshot {
+        HarnessSnapshot {
+            messages: self.messages.clone(),
+            reasoning_effort: self.reasoning_effort,
+            tool_executions: self.tool_executions,
+            sandbox_denials: self.sandbox_denials,
+            context_prunes: self.context_prunes,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: HarnessSnapshot) {
+        self.messages = snap.messages;
+        self.reasoning_effort = snap.reasoning_effort;
+        self.tool_executions = snap.tool_executions;
+        self.sandbox_denials = snap.sandbox_denials;
+        self.context_prunes = snap.context_prunes;
     }
 
     /// 针对用户输入执行完整「预算预检 -> 模型调用 -> 沙盒审批 -> 原生 PTY 执行 -> HUD 刷新 -> JSONL 审计」循环。
@@ -250,13 +308,47 @@ impl FreeHandSession {
         meter: &mut BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
+        audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut noop_mcp = NoopMcpHost;
+        self.run_prompt_with_mcp(
+            user_prompt,
+            provider,
+            sandbox,
+            runner,
+            meter,
+            gate,
+            hud_out,
+            audit,
+            observer,
+            &mut noop_mcp,
+            cancel,
+        )
+    }
+
+    /// 完整主循环入口：支持观察者、协作取消以及白名单授权的 stdio MCP 工具调用。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prompt_with_mcp<W: Write>(
+        &mut self,
+        user_prompt: &str,
+        provider: &dyn ModelProvider,
+        sandbox: &SandboxEngine,
+        runner: &dyn ShellRunner,
+        meter: &mut BudgetMeter,
+        gate: &mut dyn ApprovalGate,
+        hud_out: &mut W,
         mut audit: Option<&mut AuditWriter>,
         observer: &mut dyn HarnessObserver,
+        mcp_host: &mut dyn McpToolHost,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<RunOutcome, HarnessError> {
         self.messages.push(Message::user(user_prompt));
 
         let mut last_text = String::new();
+        let mut active_tools = self.tools.clone();
+        active_tools.extend(mcp_host.tool_specs());
 
         for _ in 0..self.opts.max_turns {
             if is_cancelled(cancel.as_deref()) {
@@ -266,8 +358,9 @@ impl FreeHandSession {
             let req = ChatRequest {
                 system_prompt: self.system_prompt.clone(),
                 messages: self.messages.clone(),
-                tools: self.tools.clone(),
+                tools: active_tools.clone(),
                 max_tokens: self.opts.max_response_tokens,
+                reasoning_effort: self.reasoning_effort,
             };
 
             // 1. 不可绕过的请求前硬预算熔断门禁
@@ -286,6 +379,7 @@ impl FreeHandSession {
 
             // 2. 调用前沿或本地模型
             let mut streamed = false;
+            let mut streamed_summary = false;
             let resp = provider
                 .complete_with_events(
                     &req,
@@ -294,18 +388,23 @@ impl FreeHandSession {
                             streamed = true;
                             observer.on_assistant_text(text);
                         }
+                        ChatEvent::ThoughtSummaryDelta(summary) => {
+                            streamed_summary = true;
+                            observer.on_thought_summary(summary);
+                        }
                     },
                     cancel.as_deref(),
                 )
                 .map_err(HarnessError::Provider)?;
 
-            // 3. 入账并刷新实时 HUD
+            // 3. 入账并刷新实时 HUD 与用量通知
             let reported_ctx = resp
                 .usage
                 .input_tokens
                 .saturating_add(resp.usage.cached_input_tokens)
                 .saturating_add(resp.usage.output_tokens);
-            let active_ctx = if reported_ctx > 0 {
+            let context_estimated = reported_ctx == 0;
+            let active_ctx = if !context_estimated {
                 reported_ctx as usize
             } else {
                 est_input_tokens as usize
@@ -326,8 +425,29 @@ impl FreeHandSession {
                     stop_reason: resp.stop_reason.clone(),
                 });
             }
+            observer.on_usage_update(&TurnUsageSnapshot {
+                context_used: active_ctx,
+                context_size: meter.context_window(),
+                context_estimated,
+                request_usage: resp.usage,
+                request_usage_reported: !context_estimated,
+                turn_cost_usd: turn_cost,
+                total_cost_usd: meter.spent_usd(),
+                max_cost_usd: meter.max_cost_usd(),
+                cumulative_input_tokens: meter.total_input_tokens(),
+                cumulative_cached_input_tokens: meter.total_cached_input_tokens(),
+                cumulative_output_tokens: meter.total_output_tokens(),
+            });
             let _ = writeln!(hud_out, "{}", meter.render_hud(self.opts.use_color));
             let _ = hud_out.flush();
+
+            if !streamed_summary {
+                if let Some(ref summary) = resp.reasoning_summary {
+                    if !summary.trim().is_empty() {
+                        observer.on_thought_summary(summary);
+                    }
+                }
+            }
 
             if !resp.text.trim().is_empty() {
                 last_text = resp.text.clone();
@@ -372,7 +492,7 @@ impl FreeHandSession {
                 return Err(HarnessError::BudgetExceeded(exceeded));
             }
 
-            // 5. 记录助手工具调用并按序经过沙盒审批 + 原生 PTY 执行
+            // 5. 记录助手工具调用并按序经过沙盒审批 + 原生 PTY / 已授权 MCP 执行
             let calls = resp.tool_calls;
             self.messages
                 .push(Message::assistant(resp.text, calls.clone()));
@@ -399,6 +519,7 @@ impl FreeHandSession {
                     hud_out,
                     audit.as_deref_mut(),
                     observer,
+                    mcp_host,
                     cancel.clone(),
                 )? {
                     ToolDispatch::Output(output) => {
@@ -455,6 +576,7 @@ impl FreeHandSession {
         hud_out: &mut W,
         audit: Option<&mut AuditWriter>,
         observer: &mut dyn HarnessObserver,
+        mcp_host: &mut dyn McpToolHost,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<ToolDispatch, HarnessError> {
         match call.name.as_str() {
@@ -464,15 +586,112 @@ impl FreeHandSession {
             "manage_context" => Ok(ToolDispatch::Output(
                 self.execute_context_tool(call, audit, observer),
             )),
+            other if mcp_host.has_tool(other) => {
+                Ok(self.execute_mcp_tool(call, mcp_host, observer, cancel))
+            }
             other => {
                 let raw_in = serde_json::from_str::<Value>(&call.arguments_json)
                     .unwrap_or_else(|_| json!({ "raw": call.arguments_json }));
                 let msg = format!(
-                    "[TOOL ERROR] unknown tool `{other}`. Available tools: `shell`, `manage_context`."
+                    "[TOOL ERROR] unknown tool `{other}`. Available tools: `shell`, `manage_context` (plus any allowlisted MCP tools)."
                 );
                 observer.on_tool_start(&call.id, other, &raw_in);
                 observer.on_tool_finished(&call.id, other, false, &msg, &json!({ "error": msg }));
                 Ok(ToolDispatch::Output(msg))
+            }
+        }
+    }
+
+    fn execute_mcp_tool(
+        &mut self,
+        call: &ToolCall,
+        mcp_host: &mut dyn McpToolHost,
+        observer: &mut dyn HarnessObserver,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> ToolDispatch {
+        let parsed: Value = match serde_json::from_str::<Value>(&call.arguments_json) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                let msg = format!(
+                    "[MCP ERROR] tool `{}` arguments must be a JSON object.",
+                    call.name
+                );
+                observer.on_tool_start(
+                    &call.id,
+                    &call.name,
+                    &json!({ "raw": call.arguments_json }),
+                );
+                observer.on_tool_finished(
+                    &call.id,
+                    &call.name,
+                    false,
+                    &msg,
+                    &json!({ "error": msg }),
+                );
+                return ToolDispatch::Output(msg);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "[MCP ERROR] invalid JSON arguments for `{}`: {err}",
+                    call.name
+                );
+                observer.on_tool_start(
+                    &call.id,
+                    &call.name,
+                    &json!({ "raw": call.arguments_json }),
+                );
+                observer.on_tool_finished(
+                    &call.id,
+                    &call.name,
+                    false,
+                    &msg,
+                    &json!({ "error": msg }),
+                );
+                return ToolDispatch::Output(msg);
+            }
+        };
+
+        observer.on_tool_start(&call.id, &call.name, &parsed);
+        observer.on_tool_in_progress(&call.id);
+
+        match mcp_host.call_tool(
+            &call.name,
+            &parsed,
+            self.opts.command_timeout,
+            cancel.as_deref(),
+        ) {
+            Ok(output) => {
+                self.tool_executions += 1;
+                let succeeded = !output.is_error;
+                observer.on_tool_finished(
+                    &call.id,
+                    &call.name,
+                    succeeded,
+                    &output.text,
+                    &json!({ "mcp": true, "isError": output.is_error }),
+                );
+                ToolDispatch::Output(output.text)
+            }
+            Err(err) => {
+                if is_cancelled(cancel.as_deref()) {
+                    observer.on_tool_finished(
+                        &call.id,
+                        &call.name,
+                        false,
+                        "[CANCELLED BY CLIENT]",
+                        &json!({ "cancelled": true }),
+                    );
+                    return ToolDispatch::Cancelled;
+                }
+                let msg = format!("[MCP ERROR] {err}");
+                observer.on_tool_finished(
+                    &call.id,
+                    &call.name,
+                    false,
+                    &msg,
+                    &json!({ "mcp": true, "error": err }),
+                );
+                ToolDispatch::Output(msg)
             }
         }
     }
@@ -490,7 +709,7 @@ impl FreeHandSession {
         observer: &mut dyn HarnessObserver,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<ToolDispatch, HarnessError> {
-        let parsed: Value = match serde_json::from_str(&call.arguments_json) {
+        let parsed: Value = match serde_json::from_str::<Value>(&call.arguments_json) {
             Ok(v) => v,
             Err(err) => {
                 let msg = format!("[TOOL ERROR] invalid JSON arguments for `shell`: {err}");
@@ -694,7 +913,7 @@ impl FreeHandSession {
         audit: Option<&mut AuditWriter>,
         observer: &mut dyn HarnessObserver,
     ) -> String {
-        let parsed: Value = match serde_json::from_str(&call.arguments_json) {
+        let parsed: Value = match serde_json::from_str::<Value>(&call.arguments_json) {
             Ok(v) => v,
             Err(err) => {
                 let msg =
@@ -970,6 +1189,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![
             ChatResponse {
                 text: String::new(),
+                reasoning_summary: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "shell".to_string(),
@@ -984,6 +1204,7 @@ mod tests {
             },
             ChatResponse {
                 text: String::new(),
+                reasoning_summary: None,
                 tool_calls: vec![ToolCall {
                     id: "c2".to_string(),
                     name: "shell".to_string(),
@@ -998,6 +1219,7 @@ mod tests {
             },
             ChatResponse {
                 text: String::new(),
+                reasoning_summary: None,
                 tool_calls: vec![ToolCall {
                     id: "c3".to_string(),
                     name: "manage_context".to_string(),
@@ -1012,6 +1234,7 @@ mod tests {
             },
             ChatResponse {
                 text: "Verified main.rs safely inside workspace.".to_string(),
+                reasoning_summary: None,
                 tool_calls: Vec::new(),
                 usage: TokenUsage {
                     input_tokens: 900,
@@ -1072,6 +1295,93 @@ mod tests {
             .any(|m| m.role == MessageRole::Tool && m.content.starts_with("[pruned tool output:")));
         let recorded = crate::audit::load_audit_records(&audit_path).unwrap();
         assert!(recorded.len() >= 6, "expected full JSONL audit trace");
+
+        // 另测已授权 MCP 工具调度与错误透传（同时 shell 沙盒依然生效）
+        struct StubMcpHost;
+        impl crate::mcp::McpToolHost for StubMcpHost {
+            fn tool_specs(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "mcp__docs__lookup".to_string(),
+                    description: "Lookup docs".to_string(),
+                    parameters_schema: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+                }]
+            }
+            fn has_tool(&self, name: &str) -> bool {
+                name == "mcp__docs__lookup"
+            }
+            fn call_tool(
+                &mut self,
+                _name: &str,
+                args: &Value,
+                _timeout: Duration,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<crate::mcp::McpCallOutput, String> {
+                if args.get("q").and_then(Value::as_str) == Some("fail") {
+                    Ok(crate::mcp::McpCallOutput {
+                        text: "doc missing".to_string(),
+                        is_error: true,
+                    })
+                } else {
+                    Ok(crate::mcp::McpCallOutput {
+                        text: "DOC_HIT".to_string(),
+                        is_error: false,
+                    })
+                }
+            }
+        }
+        let mcp_provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                text: String::new(),
+                reasoning_summary: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "m1".to_string(),
+                        name: "mcp__docs__lookup".to_string(),
+                        arguments_json: r#"{"q":"ok"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "m2".to_string(),
+                        name: "mcp__docs__lookup".to_string(),
+                        arguments_json: r#"{"q":"fail"}"#.to_string(),
+                    },
+                ],
+                usage: TokenUsage::default(),
+                stop_reason: Some("tool_use".to_string()),
+            },
+            ChatResponse {
+                text: "MCP done.".to_string(),
+                reasoning_summary: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                stop_reason: Some("end_turn".to_string()),
+            },
+        ]);
+        let mut mcp_host = StubMcpHost;
+        let mut noop_obs = NoopObserver;
+        let mcp_out = session
+            .run_prompt_with_mcp(
+                "Check docs via MCP",
+                &mcp_provider,
+                &sandbox,
+                &runner,
+                &mut meter,
+                &mut gate,
+                &mut hud_buf,
+                None,
+                &mut noop_obs,
+                &mut mcp_host,
+                None,
+            )
+            .unwrap();
+        assert_eq!(mcp_out.final_text, "MCP done.");
+        assert!(session
+            .messages()
+            .iter()
+            .any(|m| m.role == MessageRole::Tool && m.content == "DOC_HIT"));
+        assert!(session
+            .messages()
+            .iter()
+            .any(|m| m.role == MessageRole::Tool && m.content == "doc missing"));
     }
 
     #[test]
@@ -1085,6 +1395,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![
             ChatResponse {
                 text: String::new(),
+                reasoning_summary: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "shell".to_string(),
@@ -1099,6 +1410,7 @@ mod tests {
             },
             ChatResponse {
                 text: "should never be called".to_string(),
+                reasoning_summary: None,
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
                 stop_reason: None,
@@ -1141,6 +1453,7 @@ mod tests {
         let provider2 = ScriptedProvider::new(vec![
             ChatResponse {
                 text: String::new(),
+                reasoning_summary: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "shell".to_string(),
@@ -1155,6 +1468,7 @@ mod tests {
             },
             ChatResponse {
                 text: "Done".to_string(),
+                reasoning_summary: None,
                 tool_calls: Vec::new(),
                 usage: TokenUsage {
                     input_tokens: 120,

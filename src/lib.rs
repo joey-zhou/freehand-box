@@ -6,6 +6,7 @@ pub mod config;
 pub mod harness;
 pub mod hook;
 pub mod isolation;
+pub mod mcp;
 pub mod meter;
 pub mod provider;
 pub mod pty;

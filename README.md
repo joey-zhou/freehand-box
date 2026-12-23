@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-v0.4.0%20Ready-brightgreen.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.5.0%20Ready-brightgreen.svg)](#roadmap)
 
 <br/>
 
@@ -78,8 +78,8 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
   - OS-level kernel hardening across all three platforms (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup), **Linux Landlock LSM** (workspace RW / system RO confinement), and **macOS Seatbelt** (`/usr/bin/sandbox-exec`: workspace RW + credential/keychain read deny), while keeping `#![forbid(unsafe_code)]` across the entire crate.
   - Every `run` / `acp` session records structured JSONL events under `.freehand-box/sessions/<id>.jsonl` (or `--audit-log <path>`), inspectable offline via `freehand-box replay list` and `freehand-box replay --only-blocked`.
 - **Standard Agent Client Protocol (`freehand-box acp`) for IDEs & Unattended Automation**
-  - Speaks ACP v1 JSON-RPC 2.0 over stdio (`stdout` strictly reserved for ACP messages, diagnostics on `stderr`): supports `initialize`, `session/new` (with `cwd`), multi-turn `session/prompt`, real-time `session/update` (`agent_message_chunk`, `tool_call`, `tool_call_update`), live `session/cancel`, and interactive `session/request_permission`.
-  - Honors `--non-interactive`, `--extra-read-root` / `extra_read_roots` (read-only allowed, writes denied and reported cleanly without waiting for terminal input), `--max-cost`, and OS kernel isolation without changing `run`.
+  - Speaks ACP v1 JSON-RPC 2.0 over stdio (`stdout` strictly reserved for ACP messages, diagnostics on `stderr`): supports `initialize`, `session/new`, `session/load` (persistent session resume & history replay), multi-turn `session/prompt`, real-time `session/update` (`agent_message_chunk`, opt-in `--stream` Chat Completions SSE deltas, public-only `agent_thought_chunk`, `tool_call`/`tool_call_update`, and `usage_update` with context & USD cost), live `session/cancel`, `session/set_config_option` (`model` + model-gated `thought_level`), and interactive `session/request_permission`.
+  - Honors `--non-interactive`, `--extra-read-root` / `extra_read_roots` (read-only allowed, writes denied and reported cleanly without waiting for terminal input), explicit Fail-Closed stdio MCP allowlisting (`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`), `--max-cost`, and OS kernel isolation without changing `run`.
 
 ---
 
@@ -179,6 +179,7 @@ timeout_ms = 5000
 - [x] **M2 — FreeHand Loop, Multi-Provider Clients, Hook SPI & Release CI**: ~200-word FreeHand loop with model-managed context pruning, `ureq` + `rustls` clients (OpenAI/Anthropic/Gemini/OpenRouter/Ollama/LM Studio), one-line `hookwall`/`shield-onnx-bi` presets, and cross-platform GitHub Actions CI/Release workflows.
 - [x] **M3 — 3-OS Kernel Isolation, Audit Replay & Package Distribution**: Windows Job Object (`KILL_ON_JOB_CLOSE`), Linux Landlock LSM, and macOS Seatbelt (`sandbox-exec`) kernel hardening (`--os-sandbox`), structured JSONL session audit trails with offline `freehand-box replay`, 1-line `install.sh` / `install.ps1`, crates.io, and `winget` / `scoop` / Homebrew manifests.
 - [x] **M4 — Standard ACP v1 over stdio & Self-Contained Static Windows CRT**: `freehand-box acp` (`initialize`, `session/new`, multi-turn `session/prompt`, `session/update`, live `session/cancel`, `session/request_permission`), unattended `--non-interactive` + `extra_read_roots` write-redirection enforcement, and static MSVC CRT (`+crt-static`) for zero-DLL Windows x64/ARM64 portability.
+- [x] **M5 — Full ACP Client UX & Fail-Closed Stdio MCP (`v0.5.0`)**: Opt-in `acp --stream` SSE deltas, public-only `agent_thought_chunk`, `usage_update` context/cost reporting, `configOptions` + `session/set_config_option` (`model` & model-gated `thought_level`), persistent `session/load` resume/replay, and explicit allowlisted stdio MCP servers (`--allow-mcp` / `[[mcp_allowlist]]`).
 
 ---
 

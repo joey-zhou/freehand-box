@@ -65,14 +65,23 @@ impl PendingCall {
 
 pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderError> {
     let mut text = String::new();
+    let mut summary = String::new();
     let mut tools = BTreeMap::<u64, PendingCall>::new();
     let mut finish = None;
     let mut usage = Value::Null;
     let mut data = String::new();
-    // 为整个响应设置上限，包括没有换行的情况。EOF 不能替代 [DONE]。
+    // 为整个响应设置上限，包括没有换行的情况。EOF 不能替代 [DONE]，但允许 `[DONE]\n` 紧接 EOF。
     let mut lines = BufReader::new(input.take(16 * 1024 * 1024)).lines();
     loop {
-        let line = lines.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
+        let line = match lines.next() {
+            Some(res) => res.map_err(|_| invalid())?,
+            None => {
+                if data.trim() == "[DONE]" {
+                    break;
+                }
+                return Err(invalid());
+            }
+        };
         if sink.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(ProviderError::Transport("stream cancelled".into()));
         }
@@ -106,6 +115,14 @@ pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderEr
         if !delta.is_object() || !delta["function_call"].is_null() {
             return Err(invalid());
         }
+        // 仅转发服务商显式提供的公开推理摘要，不转发原始推理或加密字段。
+        if !delta["reasoning_summary"].is_null() {
+            let part = delta["reasoning_summary"].as_str().ok_or_else(invalid)?;
+            if !part.is_empty() {
+                summary.push_str(part);
+                (sink.emit)(ChatEvent::ThoughtSummaryDelta(part));
+            }
+        }
         if !delta["content"].is_null() {
             let part = delta["content"].as_str().ok_or_else(invalid)?;
             if !part.is_empty() {
@@ -123,12 +140,10 @@ pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderEr
             }
         }
         if !choice["finish_reason"].is_null() {
-            finish = Some(
-                choice["finish_reason"]
-                    .as_str()
-                    .ok_or_else(invalid)?
-                    .to_owned(),
-            );
+            let r = choice["finish_reason"].as_str().ok_or_else(invalid)?;
+            if !r.is_empty() {
+                finish = Some(r.to_owned());
+            }
         }
     }
 
@@ -153,8 +168,11 @@ pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderEr
             "function":{"name":call.name,"arguments":call.arguments}}));
     }
     // 复用非流式解析路径，避免工具和缓存 token 两套计费逻辑。
-    Ok(json!({"choices":[{"finish_reason":reason,
-        "message":{"content":text,"tool_calls":calls}}],"usage":usage}))
+    let mut message = json!({"content": text, "tool_calls": calls});
+    if !summary.is_empty() {
+        message["reasoning_summary"] = json!(summary);
+    }
+    Ok(json!({"choices":[{"finish_reason":reason,"message":message}],"usage":usage}))
 }
 
 #[cfg(test)]
@@ -192,6 +210,19 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 8);
         assert_eq!(response.usage.cached_input_tokens, 3);
         assert_eq!(response.usage.output_tokens, 4);
+
+        // 兼容 `data: [DONE]\n` 紧接 EOF、空串中间 finish_reason 及公开 reasoning_summary
+        let eof_stream = concat!(
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning_summary":"Plan step.","reasoning_content":"raw hidden","content":"ok"},"finish_reason":""}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            "data: [DONE]\n"
+        );
+        let parsed_eof =
+            crate::provider::parse_openai_response(&parse(eof_stream).unwrap()).unwrap();
+        assert_eq!(parsed_eof.text, "ok");
+        assert_eq!(parsed_eof.reasoning_summary.as_deref(), Some("Plan step."));
     }
 
     #[test]
