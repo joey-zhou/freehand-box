@@ -1,26 +1,26 @@
 class FreehandBox < Formula
   desc "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand"
   homepage "https://github.com/joey-zhou/freehand-box"
-  version "0.4.0"
+  version "0.5.0"
   license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-aarch64-apple-darwin.tar.gz"
-      sha256 "d82a71f50ce98655a8f05e0e0b07c5bf12d070f70bc0e02e4cdc366325516838"
+      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-aarch64-apple-darwin.tar.gz"
+      sha256 "7633f33765f71ede6c69b5f30c23d15879b9e5ab4f47bf5c83dec1db1d528d1f"
     else
-      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-x86_64-apple-darwin.tar.gz"
-      sha256 "ee384793bf2ba22ab044d77572244807ac099f9a37df9e6a3bb2a75e04495cd9"
+      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-x86_64-apple-darwin.tar.gz"
+      sha256 "75e32519ba48c13d4fb755c69595f4e1044ad1ebf4902a35eb6f894de5a241e8"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "ecfdf12076ab2715396071db2b1de453635d4156ef4dcb877a1604316fd9b11f"
+      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "d3bec510902b0347ac10c35c6589a2bee6ece590022c387fdc183f1cdd33e108"
     else
-      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "55008eb0bcceaba6118a951943e9e6ee99234b2249879fcf72c36afacbdd0f35"
+      url "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "67782e03c2368c9623b5d1b8d09f25e3ebf9ea46e6d3ffaa89461ebc0f60ab35"
     end
   end
 

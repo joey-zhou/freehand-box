@@ -1,16 +1,16 @@
 {
-    "version": "0.4.0",
-    "description": "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand (native Windows ConPTY, workspace allowlist, OS kernel isolation, hard USD circuit breaker, ACP over stdio, JSONL replay)",
+    "version": "0.5.0",
+    "description": "Cross-platform <5MB Rust sandboxed runtime for Microsoft FreeHand (native Windows ConPTY, workspace allowlist, OS kernel isolation, hard USD circuit breaker, full ACP v1 over stdio, allowlisted stdio MCP, JSONL replay)",
     "homepage": "https://github.com/joey-zhou/freehand-box",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-x86_64-pc-windows-msvc.zip",
-            "hash": "6d1412d61bd92b9e576764fa6edb8bfda6ca417574110a47d1317c2bef0e916f"
+            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-x86_64-pc-windows-msvc.zip",
+            "hash": "1372b27bf000df6ca4ddf1c2c4f051e4d6141fdfbb0a747d3ec91de63dddefe6"
         },
         "arm64": {
-            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.4.0/freehand-box-v0.4.0-aarch64-pc-windows-msvc.zip",
-            "hash": "6ce36a3549f5a581770f6bfe93b868954d9e4ed91573cda6794d8d1e4cacddc0"
+            "url": "https://github.com/joey-zhou/freehand-box/releases/download/v0.5.0/freehand-box-v0.5.0-aarch64-pc-windows-msvc.zip",
+            "hash": "434b2ea33f8ae5500e6753c77061fcdcaa5a42414b62ae0f8b1f49a4da6d15ec"
         }
     },
     "bin": "freehand-box.exe",
