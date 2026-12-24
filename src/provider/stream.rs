@@ -1,4 +1,4 @@
-//! Chat Completions SSE：正文可立即显示，工具须等整个响应校验通过后才能执行。
+//! 模型 SSE 流式解析（Chat Completions 与 Anthropic Messages）：正文可立即显示，工具须等整个响应校验通过后才能执行。
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,23 @@ impl Options {
         }
         Ok(())
     }
+
+    pub fn check_anthropic_usage(&self, usage: &Value) -> Result<(), ProviderError> {
+        if self.require_usage
+            && (!usage["input_tokens"].is_u64() || !usage["output_tokens"].is_u64())
+        {
+            return Err(ProviderError::MalformedResponse(
+                "streaming with --max-cost requires token usage".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    OpenAiChat,
+    AnthropicMessages,
 }
 
 pub(super) struct Sink<'a> {
@@ -73,6 +90,9 @@ pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderEr
     // 为整个响应设置上限，包括没有换行的情况。EOF 不能替代 [DONE]，但允许 `[DONE]\n` 紧接 EOF。
     let mut lines = BufReader::new(input.take(16 * 1024 * 1024)).lines();
     loop {
+        if sink.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ProviderError::Transport("stream cancelled".into()));
+        }
         let line = match lines.next() {
             Some(res) => res.map_err(|_| invalid())?,
             None => {
@@ -175,6 +195,238 @@ pub(super) fn read(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderEr
     Ok(json!({"choices":[{"finish_reason":reason,"message":message}],"usage":usage}))
 }
 
+fn invalid_anthropic() -> ProviderError {
+    ProviderError::MalformedResponse("invalid or incomplete Anthropic Messages stream".into())
+}
+
+enum AnthropicBlock {
+    Text(String),
+    Summary(String),
+    ToolUse {
+        id: String,
+        name: String,
+        partial_json: String,
+        initial_input: Value,
+    },
+    Ignored,
+}
+
+/// 解析 Anthropic Messages SSE，忽略原始 thinking/signature 字段，仅转发公开正文与摘要。
+pub(super) fn read_anthropic(input: impl Read, sink: Sink<'_>) -> Result<Value, ProviderError> {
+    let mut blocks = BTreeMap::<u64, AnthropicBlock>::new();
+    let mut usage = serde_json::Map::new();
+    let mut stop_reason: Option<String> = None;
+    let mut stopped = false;
+    let mut event_name = String::new();
+    let mut data = String::new();
+    let mut lines = BufReader::new(input.take(16 * 1024 * 1024)).lines();
+
+    loop {
+        if sink.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ProviderError::Transport("stream cancelled".into()));
+        }
+        let line = match lines.next() {
+            Some(res) => res.map_err(|_| invalid_anthropic())?,
+            None => {
+                if stopped || event_name == "message_stop" {
+                    break;
+                }
+                if !data.is_empty() {
+                    let frame: Value =
+                        serde_json::from_str(&data).map_err(|_| invalid_anthropic())?;
+                    if frame["type"].as_str() == Some("message_stop") {
+                        break;
+                    }
+                }
+                return Err(invalid_anthropic());
+            }
+        };
+        if sink.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ProviderError::Transport("stream cancelled".into()));
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            event_name = ev.trim().to_owned();
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            data.push('\n');
+            continue;
+        }
+        if !line.is_empty() || data.is_empty() {
+            continue;
+        }
+
+        let frame: Value = serde_json::from_str(&data).map_err(|_| invalid_anthropic())?;
+        let ev_type = if event_name.is_empty() {
+            frame["type"].as_str().unwrap_or_default().to_owned()
+        } else {
+            std::mem::take(&mut event_name)
+        };
+        data.clear();
+
+        match ev_type.as_str() {
+            "ping" => {}
+            "error" => return Err(invalid_anthropic()),
+            "message_start" => {
+                if let Some(u) = frame["message"]["usage"].as_object() {
+                    for (k, v) in u {
+                        usage.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            "content_block_start" => {
+                let index = frame["index"]
+                    .as_u64()
+                    .filter(|i| *i < 128)
+                    .ok_or_else(invalid_anthropic)?;
+                let cb = &frame["content_block"];
+                let block = match cb["type"].as_str() {
+                    Some("text") => {
+                        let initial = cb["text"].as_str().unwrap_or_default();
+                        if !initial.is_empty() {
+                            (sink.emit)(ChatEvent::TextDelta(initial));
+                        }
+                        AnthropicBlock::Text(initial.to_owned())
+                    }
+                    Some("thinking_summary") => {
+                        let initial = cb["summary"]
+                            .as_str()
+                            .or_else(|| cb["text"].as_str())
+                            .unwrap_or_default();
+                        if !initial.is_empty() {
+                            (sink.emit)(ChatEvent::ThoughtSummaryDelta(initial));
+                        }
+                        AnthropicBlock::Summary(initial.to_owned())
+                    }
+                    Some("tool_use") => {
+                        let id = cb["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(invalid_anthropic)?
+                            .to_owned();
+                        let name = cb["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(invalid_anthropic)?
+                            .to_owned();
+                        let initial_input = if cb["input"].is_object() {
+                            cb["input"].clone()
+                        } else {
+                            json!({})
+                        };
+                        AnthropicBlock::ToolUse {
+                            id,
+                            name,
+                            partial_json: String::new(),
+                            initial_input,
+                        }
+                    }
+                    Some(_) => AnthropicBlock::Ignored,
+                    None => return Err(invalid_anthropic()),
+                };
+                if blocks.insert(index, block).is_some() {
+                    return Err(invalid_anthropic());
+                }
+            }
+            "content_block_delta" => {
+                let index = frame["index"]
+                    .as_u64()
+                    .filter(|i| *i < 128)
+                    .ok_or_else(invalid_anthropic)?;
+                let delta = &frame["delta"];
+                let block = blocks.get_mut(&index).ok_or_else(invalid_anthropic)?;
+                match (block, delta["type"].as_str()) {
+                    (AnthropicBlock::Text(buf), Some("text_delta")) => {
+                        let part = delta["text"].as_str().ok_or_else(invalid_anthropic)?;
+                        if !part.is_empty() {
+                            buf.push_str(part);
+                            (sink.emit)(ChatEvent::TextDelta(part));
+                        }
+                    }
+                    (AnthropicBlock::Summary(buf), Some("thinking_summary_delta")) => {
+                        let part = delta["summary"]
+                            .as_str()
+                            .or_else(|| delta["text"].as_str())
+                            .ok_or_else(invalid_anthropic)?;
+                        if !part.is_empty() {
+                            buf.push_str(part);
+                            (sink.emit)(ChatEvent::ThoughtSummaryDelta(part));
+                        }
+                    }
+                    (AnthropicBlock::ToolUse { partial_json, .. }, Some("input_json_delta")) => {
+                        let part = delta["partial_json"]
+                            .as_str()
+                            .ok_or_else(invalid_anthropic)?;
+                        partial_json.push_str(part);
+                    }
+                    (AnthropicBlock::Ignored, _) => {}
+                    _ => return Err(invalid_anthropic()),
+                }
+            }
+            "content_block_stop" => {}
+            "message_delta" => {
+                if let Some(reason) = frame["delta"]["stop_reason"].as_str() {
+                    if !reason.is_empty() {
+                        stop_reason = Some(reason.to_owned());
+                    }
+                }
+                if let Some(u) = frame["usage"].as_object() {
+                    for (k, v) in u {
+                        usage.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            "message_stop" => {
+                stopped = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !stopped {
+        return Err(invalid_anthropic());
+    }
+    let reason = stop_reason.ok_or_else(invalid_anthropic)?;
+    let mut content = Vec::new();
+    let mut ids = HashSet::new();
+    for (_, block) in blocks {
+        match block {
+            AnthropicBlock::Text(text) => content.push(json!({"type": "text", "text": text})),
+            AnthropicBlock::Summary(summary) => {
+                content.push(json!({"type": "thinking_summary", "summary": summary}))
+            }
+            AnthropicBlock::ToolUse {
+                id,
+                name,
+                partial_json,
+                initial_input,
+            } => {
+                if !ids.insert(id.clone()) {
+                    return Err(invalid_anthropic());
+                }
+                let input = if partial_json.trim().is_empty() {
+                    initial_input
+                } else {
+                    serde_json::from_str::<Value>(&partial_json)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(invalid_anthropic)?
+                };
+                content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+            }
+            AnthropicBlock::Ignored => {}
+        }
+    }
+
+    Ok(json!({
+        "content": content,
+        "stop_reason": reason,
+        "usage": Value::Object(usage),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +499,99 @@ mod tests {
         assert!(capped
             .check_usage(&json!({"prompt_tokens":1,"completion_tokens":0}))
             .is_ok());
+        assert!(capped.check_anthropic_usage(&Value::Null).is_err());
+        assert!(capped
+            .check_anthropic_usage(&json!({"input_tokens":5}))
+            .is_err());
+        assert!(capped
+            .check_anthropic_usage(&json!({"input_tokens":5,"output_tokens":2}))
+            .is_ok());
+    }
+
+    #[test]
+    fn parses_anthropic_sse_with_tools_public_summary_and_rejects_truncation() {
+        let sse = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":4,"output_tokens":0}}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"secret"}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking_summary","summary":""}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_summary_delta","summary":"Plan."}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Hi "}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"there"}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_1","name":"shell","input":{}}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"}}"#,
+            "\n\n",
+            "event: message_delta\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+            "\n\n",
+            "event: message_stop\n",
+            r#"data: {"type":"message_stop"}"#,
+            "\n\n"
+        );
+        let mut texts = Vec::new();
+        let mut summaries = Vec::new();
+        let raw = read_anthropic(
+            sse.as_bytes(),
+            Sink {
+                emit: &mut |ev| match ev {
+                    ChatEvent::TextDelta(t) => texts.push(t.to_owned()),
+                    ChatEvent::ThoughtSummaryDelta(s) => summaries.push(s.to_owned()),
+                },
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let resp = crate::provider::parse_anthropic_response(&raw).unwrap();
+        assert_eq!(texts, ["Hi ", "there"]);
+        assert_eq!(summaries, ["Plan."]);
+        assert_eq!(resp.text, "Hi there");
+        assert_eq!(resp.reasoning_summary.as_deref(), Some("Plan."));
+        assert_eq!(resp.tool_calls[0].id, "toolu_1");
+        assert_eq!(resp.tool_calls[0].arguments_json, r#"{"command":"pwd"}"#);
+        assert_eq!(resp.usage.input_tokens, 12);
+        assert_eq!(resp.usage.cached_input_tokens, 4);
+        assert_eq!(resp.usage.output_tokens, 9);
+
+        // 缺少 message_stop 必须报错
+        let truncated = sse.split("event: message_stop").next().unwrap();
+        assert!(read_anthropic(
+            truncated.as_bytes(),
+            Sink {
+                emit: &mut |_| {},
+                cancel: None,
+            },
+        )
+        .is_err());
+
+        // 已触发取消信号必须中止流读取
+        let cancel = AtomicBool::new(true);
+        let cancelled = read(
+            b"data: [DONE]\n\n".as_slice(),
+            Sink {
+                emit: &mut |_| {},
+                cancel: Some(&cancel),
+            },
+        );
+        assert!(matches!(cancelled, Err(ProviderError::Transport(_))));
     }
 }

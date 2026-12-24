@@ -4,7 +4,7 @@
 //! - 绝不仅凭 ACP `session/new` / `session/load` 传入的服务条目就执行任意二进制；
 //! - 仅当 `name` 与 `command` 同时匹配 `.freehand-box.toml` 的 `mcp_allowlist` 或 CLI `--allow-mcp` 时才允许启动；
 //! - 严禁 MCP 工具覆盖内置 `shell` 或 `manage_context` 工具名（统一命名空间 `mcp__<server>__<tool>`）；
-//! - 每个 MCP 请求均受单次超时与协作取消约束，会话释放时自动终止并回收子进程。
+//! - 每个 MCP 请求均受单次超时与协作取消约束，并纳入 OS 进程树生命周期管理（Windows Job Object / Unix 进程组），确保会话取消或退出时 0 孤儿残留。
 
 use std::collections::HashMap;
 use std::fs;
@@ -209,11 +209,71 @@ struct DiscoveredMcpTool {
     input_schema: Value,
 }
 
+struct ProcessTreeGuard {
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
+    #[cfg(unix)]
+    pgid: u32,
+}
+
+impl ProcessTreeGuard {
+    #[cfg(windows)]
+    fn attach(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut info = win32job::ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = win32job::Job::create_with_limit_info(&mut info)
+            .map_err(|err| format!("create MCP Job Object failed: {err}"))?;
+        // 指针类型转换无需 unsafe；句柄归属 Job 后随会话取消或进程退出内核原子回收整棵子孙树。
+        job.assign_process(child.as_raw_handle() as _)
+            .map_err(|err| format!("assign MCP process to Job Object failed: {err}"))?;
+        Ok(Self { job: Some(job) })
+    }
+
+    #[cfg(unix)]
+    fn attach(child: &Child) -> Result<Self, String> {
+        Ok(Self { pgid: child.id() })
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn attach(_child: &Child) -> Result<Self, String> {
+        Ok(Self {})
+    }
+
+    fn terminate(&mut self) {
+        #[cfg(windows)]
+        {
+            // 释放 Job 句柄即触发 KILL_ON_JOB_CLOSE，内核立即终止树内全部进程。
+            drop(self.job.take());
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(pgid) = i32::try_from(self.pgid) {
+                if pgid > 0 {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pgid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 struct StdioMcpConnection {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
+    tree_guard: Option<ProcessTreeGuard>,
     rx: mpsc::Receiver<Value>,
     next_id: u64,
+    terminated: bool,
 }
 
 impl StdioMcpConnection {
@@ -228,6 +288,12 @@ impl StdioMcpConnection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // 独立进程组确保取消或退出时可通过 killpg(-pgid, SIGKILL) 回收全部孙进程。
+            cmd.process_group(0);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -235,14 +301,36 @@ impl StdioMcpConnection {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("spawn MCP server `{}` failed: {err}", spec.name))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("MCP server `{}` missing stdin pipe", spec.name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("MCP server `{}` missing stdout pipe", spec.name))?;
+        let tree_guard = match ProcessTreeGuard::attach(&child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "isolate MCP server `{}` process tree failed (fail-closed): {err}",
+                    spec.name
+                ));
+            }
+        };
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                drop(tree_guard);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("MCP server `{}` missing stdin pipe", spec.name));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(stdin);
+                drop(tree_guard);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("MCP server `{}` missing stdout pipe", spec.name));
+            }
+        };
 
         let (tx, rx) = mpsc::channel::<Value>();
         thread::spawn(move || {
@@ -269,9 +357,11 @@ impl StdioMcpConnection {
 
         let mut conn = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
+            tree_guard: Some(tree_guard),
             rx,
             next_id: 1,
+            terminated: false,
         };
 
         // 1. MCP initialize 握手
@@ -326,12 +416,15 @@ impl StdioMcpConnection {
     }
 
     fn send_json(&mut self, value: &Value) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("MCP server was terminated".to_string());
+        };
         let encoded =
             serde_json::to_string(value).map_err(|err| format!("encode MCP JSON failed: {err}"))?;
-        self.stdin
+        stdin
             .write_all(encoded.as_bytes())
-            .and_then(|_| self.stdin.write_all(b"\n"))
-            .and_then(|_| self.stdin.flush())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
             .map_err(|err| format!("write MCP stdin failed: {err}"))
     }
 
@@ -343,6 +436,21 @@ impl StdioMcpConnection {
         }))
     }
 
+    fn terminate_and_reap(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        drop(self.stdin.take());
+        if let Some(mut guard) = self.tree_guard.take() {
+            guard.terminate();
+        } else {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     fn request(
         &mut self,
         method: &str,
@@ -350,6 +458,9 @@ impl StdioMcpConnection {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
+        if self.terminated {
+            return Err("MCP server was terminated".to_string());
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -363,10 +474,12 @@ impl StdioMcpConnection {
         let deadline = Instant::now() + timeout;
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                self.terminate_and_reap();
                 return Err("MCP tool call cancelled".to_string());
             }
             let now = Instant::now();
             if now >= deadline {
+                self.terminate_and_reap();
                 return Err(format!(
                     "MCP `{method}` timed out after {}ms",
                     timeout.as_millis()
@@ -400,8 +513,7 @@ impl StdioMcpConnection {
 
 impl Drop for StdioMcpConnection {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate_and_reap();
     }
 }
 
@@ -623,5 +735,176 @@ mod tests {
             .rejected
             .iter()
             .any(|r| r.name == "evil" && r.reason.contains("mcp_allowlist")));
+    }
+
+    #[test]
+    fn terminates_mcp_grandchild_process_tree_on_cancel_leaving_zero_orphans() {
+        use std::sync::Arc;
+
+        let dir =
+            std::env::temp_dir().join(format!("freehand_box_mcp_tree_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+
+        #[cfg(windows)]
+        let (command, args, script_path) = {
+            let script = dir.join("mock_mcp.ps1");
+            let body = r#"
+$ErrorActionPreference = 'Stop'
+$initLine = [Console]::In.ReadLine()
+$initObj = $initLine | ConvertFrom-Json
+[Console]::Out.WriteLine((@{ jsonrpc='2.0'; id=$initObj.id; result=@{ protocolVersion='2024-11-05'; capabilities=@{}; serverInfo=@{ name='hang'; version='0.1' } } } | ConvertTo-Json -Compress -Depth 6))
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+$listLine = [Console]::In.ReadLine()
+$listObj = $listLine | ConvertFrom-Json
+[Console]::Out.WriteLine((@{ jsonrpc='2.0'; id=$listObj.id; result=@{ tools=@(@{ name='hang'; description='hang'; inputSchema=@{ type='object'; properties=@{} } }) } } | ConvertTo-Json -Compress -Depth 6))
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+$gc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden
+Set-Content -LiteralPath $env:FREEHAND_MCP_PID_FILE -Value $gc.Id -Encoding Ascii
+Start-Sleep -Seconds 60
+"#;
+            fs::write(&script, body).unwrap();
+            (
+                "powershell.exe".to_string(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script.to_string_lossy().into_owned(),
+                ],
+                script,
+            )
+        };
+
+        #[cfg(unix)]
+        let (command, args, script_path) = {
+            let script = dir.join("mock_mcp.sh");
+            let body = r#"#!/bin/sh
+IFS= read -r init_line
+init_id=$(printf '%s' "$init_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"hang","version":"0.1"}}}\n' "$init_id"
+IFS= read -r _
+IFS= read -r list_line
+list_id=$(printf '%s' "$list_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"hang","description":"hang","inputSchema":{"type":"object","properties":{}}}]}}\n' "$list_id"
+IFS= read -r _
+sleep 60 &
+echo $! > "$FREEHAND_MCP_PID_FILE"
+wait
+"#;
+            fs::write(&script, body).unwrap();
+            (
+                "/bin/sh".to_string(),
+                vec![script.to_string_lossy().into_owned()],
+                script,
+            )
+        };
+
+        let _ = &script_path;
+        let spec = McpServerSpec {
+            name: "hang".to_string(),
+            command: command.clone(),
+            args,
+            env: vec![(
+                "FREEHAND_MCP_PID_FILE".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            )],
+        };
+        let allowlist = vec![McpAllowEntry {
+            name: "hang".to_string(),
+            command,
+        }];
+
+        let mut mgr = McpManager::connect_allowlisted(
+            &[spec],
+            Vec::new(),
+            &allowlist,
+            &dir,
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            mgr.connected_server_count(),
+            1,
+            "rejected: {:?}",
+            mgr.rejected
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let pid_file_bg = pid_file.clone();
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(text) = fs::read_to_string(&pid_file_bg) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        cancel_bg.store(true, Ordering::Release);
+                        return Some(pid);
+                    }
+                }
+                if Instant::now() >= deadline {
+                    cancel_bg.store(true, Ordering::Release);
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let err = mgr
+            .call_tool(
+                "mcp__hang__hang",
+                &json!({}),
+                Duration::from_secs(15),
+                Some(&cancel),
+            )
+            .unwrap_err();
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+
+        let grandchild_pid = watcher.join().unwrap().expect("grandchild PID recorded");
+
+        // 轮询等待 OS 内核完成整棵子孙进程树回收（通常 <100ms）
+        let is_alive = |pid: u32| -> bool {
+            #[cfg(windows)]
+            {
+                let out = Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                    .output()
+                    .ok();
+                let pid_token = format!("\"{pid}\"");
+                out.is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid_token))
+            }
+            #[cfg(unix)]
+            {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+            }
+        };
+
+        let check_deadline = Instant::now() + Duration::from_secs(3);
+        let mut alive = is_alive(grandchild_pid);
+        while alive && Instant::now() < check_deadline {
+            thread::sleep(Duration::from_millis(50));
+            alive = is_alive(grandchild_pid);
+        }
+
+        if alive {
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &grandchild_pid.to_string()])
+                .output();
+            #[cfg(unix)]
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(grandchild_pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !alive,
+            "grandchild MCP process PID {grandchild_pid} leaked after cancel"
+        );
     }
 }

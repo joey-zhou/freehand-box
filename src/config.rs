@@ -426,6 +426,16 @@ impl RuntimeConfig {
             });
         }
 
+        let api_key_env = overrides.api_key_env.or(provider_file.api_key_env);
+        if let Some(ref var) = api_key_env {
+            if var.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "provider.api_key_env",
+                    detail: "environment variable name cannot be empty".to_string(),
+                });
+            }
+        }
+
         let api_timeout_secs = overrides
             .api_timeout_secs
             .or(provider_file.api_timeout_secs)
@@ -496,7 +506,7 @@ impl RuntimeConfig {
             available_models,
             provider,
             base_url,
-            api_key_env: overrides.api_key_env.or(provider_file.api_key_env),
+            api_key_env,
             api_timeout: Duration::from_secs(api_timeout_secs),
             max_response_tokens,
             max_turns,

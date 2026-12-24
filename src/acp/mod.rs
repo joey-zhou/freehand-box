@@ -1199,7 +1199,10 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
         if session.provider.is_none() {
             match self.factory.create_provider(&session.cfg) {
                 Ok(p) => session.provider = Some(p),
-                Err(err @ ProviderError::MissingApiKey { .. }) => {
+                Err(
+                    err @ (ProviderError::MissingApiKey { .. }
+                    | ProviderError::CustomBaseUrlRequiresApiKeyEnv { .. }),
+                ) => {
                     self.send_error(id, ERR_AUTH_REQUIRED, err.to_string());
                     return;
                 }
@@ -1320,7 +1323,10 @@ impl<W: Write + Send + 'static> AcpDispatcher<W> {
             Err(HarnessError::Pty(PtyError::Cancelled)) => {
                 self.send_result(id, json!({ "stopReason": "cancelled" }));
             }
-            Err(HarnessError::Provider(err @ ProviderError::MissingApiKey { .. })) => {
+            Err(HarnessError::Provider(
+                err @ (ProviderError::MissingApiKey { .. }
+                | ProviderError::CustomBaseUrlRequiresApiKeyEnv { .. }),
+            )) => {
                 self.send_error(id, ERR_AUTH_REQUIRED, err.to_string());
             }
             Err(err) => {

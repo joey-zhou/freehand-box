@@ -4,6 +4,8 @@ use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use freehand_box::acp::run_stdio_server_with_streaming;
 use freehand_box::audit::{
@@ -13,14 +15,17 @@ use freehand_box::config::{
     ApprovalMode, ConfigOverrides, HookConfig, McpAllowEntry, ProviderKind, RuntimeConfig,
     DEFAULT_HOOK_TIMEOUT_MS,
 };
-use freehand_box::harness::{FreeHandSession, HarnessError, HarnessOptions, StopReason};
+use freehand_box::harness::{
+    FreeHandSession, HarnessError, HarnessObserver, HarnessOptions, NoopObserver, StopReason,
+    TurnUsageSnapshot,
+};
 use freehand_box::hook::build_hook;
 use freehand_box::isolation::{probe_os_sandbox, run_isolate_trampoline, OsSandboxMode};
 use freehand_box::meter::BudgetMeter;
 use freehand_box::provider::{HttpProvider, ProviderEndpoint};
 use freehand_box::pty::{
     detect_shell, discover_available_shells, native_pty_backend_name, probe_native_pty,
-    ExecRequest, NativePtyRunner, ShellRunner,
+    ExecRequest, NativePtyRunner, PtyError, ShellRunner,
 };
 use freehand_box::sandbox::approval::{render_approval_box, DenyAllGate, TerminalApprovalGate};
 use freehand_box::sandbox::path_guard::WorkspaceJail;
@@ -50,6 +55,7 @@ enum Command {
     Run {
         prompt: Option<String>,
         opts: CliOptions,
+        stream: bool,
     },
     Acp {
         opts: CliOptions,
@@ -376,6 +382,7 @@ fn parse_exec(args: &[String]) -> Result<Command, String> {
 fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut opts = CliOptions::default();
     let mut prompt_parts = Vec::new();
+    let mut stream = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -383,6 +390,11 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         if arg == "--" {
             prompt_parts.extend(args[i + 1..].iter().cloned());
             break;
+        }
+        if arg == "--stream" {
+            stream = true;
+            i += 1;
+            continue;
         }
         if arg.starts_with('-') {
             if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
@@ -401,7 +413,11 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         Some(prompt_parts.join(" "))
     };
 
-    Ok(Command::Run { prompt, opts })
+    Ok(Command::Run {
+        prompt,
+        opts,
+        stream,
+    })
 }
 
 fn parse_acp(args: &[String]) -> Result<Command, String> {
@@ -929,7 +945,51 @@ fn open_audit_writer(cfg: &RuntimeConfig) -> Result<Option<AuditWriter>, String>
     Ok(Some(writer))
 }
 
-fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, String> {
+struct CliStreamObserver {
+    wrote_text: bool,
+    ended_with_newline: bool,
+}
+
+impl CliStreamObserver {
+    fn new() -> Self {
+        Self {
+            wrote_text: false,
+            ended_with_newline: true,
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.wrote_text && !self.ended_with_newline {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\n");
+            let _ = out.flush();
+            self.ended_with_newline = true;
+        }
+    }
+}
+
+impl HarnessObserver for CliStreamObserver {
+    fn on_assistant_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut out = io::stdout();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+        self.wrote_text = true;
+        self.ended_with_newline = text.ends_with('\n');
+    }
+
+    fn on_usage_update(&mut self, _usage: &TurnUsageSnapshot) {
+        self.finish_line();
+    }
+
+    fn on_tool_start(&mut self, _call_id: &str, _tool_name: &str, _raw_input: &serde_json::Value) {
+        self.finish_line();
+    }
+}
+
+fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<ExitCode, String> {
     let (cfg, use_color) = load_config(opts)?;
     let runner = NativePtyRunner::auto(cfg.shell.as_deref()).map_err(|err| err.to_string())?;
     let shell_label = runner.shell().kind.label().to_string();
@@ -942,7 +1002,23 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
         return Ok(ExitCode::from(4));
     }
 
-    let provider = HttpProvider::from_config(&cfg).map_err(|err| err.to_string())?;
+    let mut provider = HttpProvider::from_config(&cfg).map_err(|err| err.to_string())?;
+    if stream {
+        provider = provider.with_streaming(&cfg);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_signal = Arc::clone(&cancel);
+    // 首次 Ctrl+C 触发优雅取消（终止 PTY、刷写审计日志）；再次按下立即强制退出 130 防止网络读阻塞。
+    let _ = ctrlc::set_handler(move || {
+        if cancel_for_signal.swap(true, Ordering::AcqRel) {
+            std::process::exit(130);
+        }
+        let _ = io::stderr()
+            .write_all(b"\n[freehand-box] interrupting... (press Ctrl+C again to force exit)\n");
+        let _ = io::stderr().flush();
+    });
+
     let mut audit = open_audit_writer(&cfg)?;
     if let Some(ref mut w) = audit {
         let _ = w.record(AuditEvent::SessionStart {
@@ -975,11 +1051,12 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
         .map(|w| format!(" audit={}", w.path().display()))
         .unwrap_or_default();
     eprintln!(
-        "[freehand-box v{VERSION}] provider={} model={} shell={} os_sandbox={} workspace={}{audit_hint}",
+        "[freehand-box v{VERSION}] provider={} model={} shell={} os_sandbox={} stream={} workspace={}{audit_hint}",
         provider.endpoint().kind.as_str(),
         provider.endpoint().wire_model,
         shell_label,
         cfg.os_sandbox,
+        stream,
         cfg.workspace.display()
     );
 
@@ -996,6 +1073,8 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
             &mut meter,
             interactive_approval,
             use_color,
+            stream,
+            &cancel,
             audit.as_mut(),
         );
     }
@@ -1009,6 +1088,7 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
 
     eprintln!("Interactive FreeHand session ready. Type your task, `:hud`, or `:quit`.");
     loop {
+        cancel.store(false, Ordering::Release);
         eprint!("freehand> ");
         let _ = io::stderr().flush();
 
@@ -1042,6 +1122,8 @@ fn handle_run(prompt: Option<String>, opts: CliOptions) -> Result<ExitCode, Stri
             &mut meter,
             interactive_approval,
             use_color,
+            stream,
+            &cancel,
             audit.as_mut(),
         )?;
         if code == ExitCode::from(4) {
@@ -1062,14 +1144,25 @@ fn run_single_prompt(
     meter: &mut BudgetMeter,
     interactive_approval: bool,
     use_color: bool,
+    stream: bool,
+    cancel: &Arc<AtomicBool>,
     mut audit: Option<&mut AuditWriter>,
 ) -> Result<ExitCode, String> {
     let mut hud_out = io::stderr();
+    let mut stream_observer = CliStreamObserver::new();
+    let mut noop_observer = NoopObserver;
+    let observer: &mut dyn HarnessObserver = if stream {
+        &mut stream_observer
+    } else {
+        &mut noop_observer
+    };
+    let cancel_opt = Some(Arc::clone(cancel));
+
     let result = if interactive_approval {
         let stdin = io::stdin();
         let stderr = io::stderr();
         let mut gate = TerminalApprovalGate::new(stdin.lock(), stderr.lock(), use_color);
-        session.run_prompt(
+        session.run_prompt_with_observer(
             prompt,
             provider,
             sandbox,
@@ -1078,11 +1171,13 @@ fn run_single_prompt(
             &mut gate,
             &mut hud_out,
             audit.as_deref_mut(),
+            observer,
+            cancel_opt,
         )
     } else {
         let stderr = io::stderr();
         let mut gate = DenyAllGate::new(stderr.lock(), use_color);
-        session.run_prompt(
+        session.run_prompt_with_observer(
             prompt,
             provider,
             sandbox,
@@ -1091,8 +1186,13 @@ fn run_single_prompt(
             &mut gate,
             &mut hud_out,
             audit.as_deref_mut(),
+            observer,
+            cancel_opt,
         )
     };
+    if stream {
+        stream_observer.finish_line();
+    }
 
     match result {
         Ok(outcome) => {
@@ -1106,8 +1206,12 @@ fn run_single_prompt(
                     spent_usd: outcome.spent_usd,
                 });
             }
-            if !outcome.final_text.is_empty() {
+            if !stream && !outcome.final_text.is_empty() {
                 println!("{}", outcome.final_text);
+            }
+            if outcome.stop_reason == StopReason::Cancelled {
+                eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+                return Ok(ExitCode::from(130));
             }
             if outcome.stop_reason == StopReason::MaxTurnsReached {
                 eprintln!(
@@ -1131,7 +1235,37 @@ fn run_single_prompt(
             eprintln!("{}", exceeded.format_report());
             Ok(ExitCode::from(4))
         }
-        Err(HarnessError::Provider(err)) => Err(err.to_string()),
+        Err(HarnessError::Pty(PtyError::Cancelled)) => {
+            if let Some(w) = audit {
+                let _ = w.record(AuditEvent::SessionEnd {
+                    stop_reason: "Cancelled".to_string(),
+                    turns: meter.turns(),
+                    tool_executions: 0,
+                    sandbox_denials: 0,
+                    context_prunes: 0,
+                    spent_usd: meter.spent_usd(),
+                });
+            }
+            eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+            Ok(ExitCode::from(130))
+        }
+        Err(HarnessError::Provider(err)) => {
+            if cancel.load(Ordering::Acquire) {
+                if let Some(w) = audit {
+                    let _ = w.record(AuditEvent::SessionEnd {
+                        stop_reason: "Cancelled".to_string(),
+                        turns: meter.turns(),
+                        tool_executions: 0,
+                        sandbox_denials: 0,
+                        context_prunes: 0,
+                        spent_usd: meter.spent_usd(),
+                    });
+                }
+                eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+                return Ok(ExitCode::from(130));
+            }
+            Err(err.to_string())
+        }
         Err(HarnessError::Pty(err)) => Err(err.to_string()),
     }
 }
@@ -1170,7 +1304,7 @@ OPTIONS:
       --provider <PRESET>      openai | anthropic | gemini | openrouter | ollama | lmstudio | custom
       --base-url <URL>         Override provider API base URL (local / enterprise gateway)
       --api-key-env <VAR>      Environment variable holding the API key
-      --stream                 ACP only: request Chat Completions SSE with usage
+      --stream                 `run` / `acp`: enable real-time SSE streaming (Chat Completions & Anthropic)
       --api-timeout <SECS>     Model HTTP request timeout in seconds (default: 120)
       --max-tokens <N>         Max output tokens per turn (default: 4096)
       --max-turns <N>          Max agent turns per prompt (default: 40)
@@ -1229,7 +1363,11 @@ fn main() -> ExitCode {
         Ok(Command::Policy { action, opts }) => handle_policy(action, opts),
         Ok(Command::Replay { action, opts }) => handle_replay(action, opts),
         Ok(Command::Exec { command, opts }) => handle_exec(command, opts),
-        Ok(Command::Run { prompt, opts }) => handle_run(prompt, opts),
+        Ok(Command::Run {
+            prompt,
+            opts,
+            stream,
+        }) => handle_run(prompt, opts, stream),
         Ok(Command::Acp { opts, stream }) => handle_acp(opts, stream),
         Err(msg) => {
             eprintln!("error: {msg}\nRun `freehand-box --help` for usage.");
@@ -1332,6 +1470,7 @@ mod tests {
 
         let run = parse_cli(&vec_s(&[
             "run",
+            "--stream",
             "--provider",
             "ollama",
             "--model",
@@ -1346,7 +1485,12 @@ mod tests {
         ]))
         .unwrap();
         match run {
-            Command::Run { prompt, opts } => {
+            Command::Run {
+                prompt,
+                opts,
+                stream,
+            } => {
+                assert!(stream);
                 assert_eq!(prompt.as_deref(), Some("Fix tests"));
                 assert_eq!(opts.provider, Some(ProviderKind::Ollama));
                 assert_eq!(opts.audit_enabled, Some(false));

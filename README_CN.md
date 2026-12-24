@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-v0.5.0%20就绪-brightgreen.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.6.0%20就绪-brightgreen.svg)](#路线图)
 
 <br/>
 
@@ -78,8 +78,11 @@ flowchart LR
   - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 原子回收子孙进程树）、**Linux Landlock LSM**（仅工作区与 `/tmp` 可写、系统目录只读）与 **macOS Seatbelt**（`/usr/bin/sandbox-exec`：仅工作区/临时目录可写并阻断 SSH/AWS/钥匙串/浏览器凭据读取），全仓维持 `#![forbid(unsafe_code)]`。
   - 每次 `run` / `acp` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
 - **标准 Agent Client Protocol 接入与无人值守运行（`freehand-box acp`）**
-  - 通过 stdio 传输 ACP v1 JSON-RPC 2.0（`stdout` 严格只输出 ACP 协议消息，诊断日志全走 `stderr`），原生支持 `initialize`、`session/new`、`session/load`（重启恢复会话与历史回放）、同会话多轮 `session/prompt`、`session/update`（`agent_message_chunk`、可选 `--stream` 流式 SSE 正文、仅转发公开摘要的 `agent_thought_chunk`、`tool_call`/`tool_call_update` 与 `usage_update` 上下文/费用上报）、实时 `session/cancel`、`session/set_config_option`（切模型与按模型能力开放的 `thought_level`）及交互式 `session/request_permission`。
-  - 完整复用现有沙盒、`--max-cost` 硬熔断、无人值守 `--non-interactive`、`--extra-read-root` / `extra_read_roots`（只读放行、禁止写入）以及显式白名单授权的 stdio MCP 服务（`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`，默认 Fail-Closed 绝不执行未授权外部程序），不影响原有 `run` 子命令。
+  - 通过 stdio 传输 ACP v1 JSON-RPC 2.0（`stdout` 严格只输出 ACP 协议消息，诊断日志全走 `stderr`），原生支持 `initialize`、`session/new`、`session/load`（重启恢复会话与历史回放）、同会话多轮 `session/prompt`、`session/update`（`agent_message_chunk`、可选 `--stream` Chat Completions 与 Anthropic Messages 流式 SSE 正文、仅转发公开摘要的 `agent_thought_chunk`、`tool_call`/`tool_call_update` 与 `usage_update` 上下文/费用上报）、实时 `session/cancel`、`session/set_config_option`（切模型与按模型能力开放的 `thought_level`）及交互式 `session/request_permission`。
+  - 完整复用现有沙盒、`--max-cost` 硬熔断、无人值守 `--non-interactive`、`--extra-read-root` / `extra_read_roots`（只读放行、禁止写入）以及显式白名单授权的 stdio MCP 服务（`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`，默认 Fail-Closed 且纳入 Windows Job Object / Unix 进程组生命周期管理，取消或退出时 0 孤儿残留）。
+- **传输与凭据安全加固（`v0.6.0`）**
+  - 配置自定义 `--base-url` / `[provider].base_url` 时严禁静默回落读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`，未显式指定 `--api-key-env` 时直接 Fail-Closed 报错。
+  - HTTP 客户端显式禁用 3xx 自动重定向（`max_redirects(0)`），防止 SSRF 与凭据泄漏。
 
 ---
 
@@ -118,8 +121,11 @@ freehand-box policy test "Remove-Item -Recurse -Force ./src"
 # 3. 通过沙盒 + 红框审批 + OS 内核隔离 + 原生 PTY 执行单条命令
 freehand-box exec --os-sandbox strict -- "cargo test --lib"
 
-# 4. 启动带工作区沙盒、美元硬熔断与自动 JSONL 审计的 FreeHand 会话
-freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "修复失败的单元测试"
+# 4. 启动带工作区沙盒、美元硬熔断、实时流式输出与自动 JSONL 审计的 FreeHand 会话
+freehand-box run --stream --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "修复失败的单元测试"
+
+# 自定义 OpenAI 兼容网关（必须显式指定 --api-key-env，默认 Fail-Closed）：
+freehand-box run --stream --base-url https://gateway.example/v1 --api-key-env MY_GATEWAY_KEY --model gpt-4.1 "总结本次改动"
 
 # 零费用本地 Ollama 模型：
 freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "总结这个仓库的结构"
@@ -134,10 +140,54 @@ freehand-box replay --only-blocked
 
 # 6. 通过标准 ACP v1（stdio）接入编辑器、IDE 或自动化客户端
 freehand-box acp --max-cost 0.50
-# 在支持 SSE 和 include_usage 的 Chat Completions 端点上启用逐段输出：
+# 在支持 SSE 的 Chat Completions 或 Anthropic Messages 端点上启用逐段输出：
 freehand-box acp --stream --provider openai --model gpt-4.1
 # 无人值守模式 + 工作区外只读授权目录：
 freehand-box acp --non-interactive --extra-read-root /path/to/docs --max-cost 0.50
+```
+
+### IDE ACP 一键配置（可直接复制）
+
+#### Zed（`settings.json`）
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "type": "custom",
+      "command": "freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
+```
+
+#### VS Code（ACP Client 扩展 `formulahendry.vscode-acp`，`.vscode/settings.json` 或用户 `settings.json`）
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "command": "freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
+```
+
+#### JetBrains（macOS/Linux：`~/.jetbrains/acp.json`，Windows：`%USERPROFILE%\.jetbrains\acp.json`）
+
+JetBrains GUI 进程继承的 `PATH` 较精简，请填写 `freehand-box` 的绝对路径。
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "command": "/absolute/path/to/freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
 ```
 
 ### `.freehand-box.toml` 策略示例
@@ -180,6 +230,7 @@ timeout_ms = 5000
 - [x] **M3 — 三端内核级加固、审计回放与全渠道分发**：Windows Job Object（`KILL_ON_JOB_CLOSE`）、Linux Landlock LSM 与 macOS Seatbelt（`sandbox-exec`）三端内核隔离（`--os-sandbox`）、JSONL 会话审计日志与 `freehand-box replay` 离线复盘、`install.sh` / `install.ps1` 一键脚本、crates.io 及 `winget` / `scoop` / Homebrew 清单。
 - [x] **M4 — 标准 ACP v1（stdio）接入与 Windows 静态 CRT 零 DLL 依赖**：新增 `freehand-box acp`（`initialize` / `session/new` / 多轮 `session/prompt` / `session/update` / 实时 `session/cancel` / `session/request_permission`），强化 `--non-interactive` + `extra_read_roots` 写重定向拦截，并为 Windows x64/ARM64 开启静态 CRT（`+crt-static`）彻底摆脱 `vcruntime140.dll` 外部依赖。
 - [x] **M5 — ACP 完整交互能力与白名单 stdio MCP（`v0.5.0`）**：支持 `acp --stream` SSE 流式正文、公开推理摘要 `agent_thought_chunk`、`usage_update` 上下文/费用上报、`configOptions` + `session/set_config_option`（客户端切模型与按模型开放的 `thought_level`）、`session/load` 重启恢复与历史回放，以及默认 Fail-Closed 的白名单 stdio MCP 服务接入（`--allow-mcp` / `[[mcp_allowlist]]`）。
+- [x] **M6 — 传输安全加固、`run --stream` 与 MCP 进程树回收（`v0.6.0`）**：自定义 `base_url` 必须显式指定 `--api-key-env`（严禁回落默认密钥变量），显式禁用 HTTP 3xx 自动重定向（`max_redirects(0)`），新增 `run --stream` 实时流式输出（Chat Completions & Anthropic Messages SSE）与 Ctrl+C 安全中断清理，白名单 stdio MCP 纳入 Windows Job Object / Unix 进程组生命周期管理，并补充 Zed / VS Code / JetBrains 一键 ACP 配置段。
 
 ---
 

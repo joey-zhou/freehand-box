@@ -189,6 +189,7 @@ pub struct ChatResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
     MissingApiKey { env_var: String, provider: String },
+    CustomBaseUrlRequiresApiKeyEnv { provider: String, base_url: String },
     RateLimited { status: u16, detail: String },
     HttpStatus { status: u16, detail: String },
     Transport(String),
@@ -201,6 +202,10 @@ impl fmt::Display for ProviderError {
             Self::MissingApiKey { env_var, provider } => write!(
                 f,
                 "missing API key for provider `{provider}`: set environment variable `{env_var}`"
+            ),
+            Self::CustomBaseUrlRequiresApiKeyEnv { provider, base_url } => write!(
+                f,
+                "custom base_url `{base_url}` for provider `{provider}` requires explicit `--api-key-env <VAR>` (or `[provider].api_key_env`); refusing to fall back to default provider API key env vars (fail-closed)"
             ),
             Self::RateLimited { status, detail } => {
                 write!(f, "provider rate limited (HTTP {status}): {detail}")
@@ -228,64 +233,87 @@ pub struct ProviderEndpoint {
     pub timeout: Duration,
 }
 
+fn provider_defaults(
+    kind: ProviderKind,
+) -> (&'static str, WireProtocol, Option<&'static str>, bool) {
+    match kind {
+        ProviderKind::OpenAi => (
+            "https://api.openai.com/v1",
+            WireProtocol::OpenAiChat,
+            Some("OPENAI_API_KEY"),
+            true,
+        ),
+        ProviderKind::Anthropic => (
+            "https://api.anthropic.com/v1",
+            WireProtocol::AnthropicMessages,
+            Some("ANTHROPIC_API_KEY"),
+            true,
+        ),
+        ProviderKind::Gemini => (
+            "https://generativelanguage.googleapis.com/v1beta",
+            WireProtocol::GeminiGenerateContent,
+            Some("GEMINI_API_KEY"),
+            true,
+        ),
+        ProviderKind::OpenRouter => (
+            "https://openrouter.ai/api/v1",
+            WireProtocol::OpenAiChat,
+            Some("OPENROUTER_API_KEY"),
+            true,
+        ),
+        ProviderKind::Ollama => (
+            "http://127.0.0.1:11434/v1",
+            WireProtocol::OpenAiChat,
+            Some("OLLAMA_API_KEY"),
+            false,
+        ),
+        ProviderKind::LmStudio => (
+            "http://127.0.0.1:1234/v1",
+            WireProtocol::OpenAiChat,
+            Some("LMSTUDIO_API_KEY"),
+            false,
+        ),
+        ProviderKind::OpenAiCompatible => (
+            "http://127.0.0.1:8000/v1",
+            WireProtocol::OpenAiChat,
+            None,
+            true,
+        ),
+    }
+}
+
 impl ProviderEndpoint {
     pub fn from_config(cfg: &RuntimeConfig) -> Self {
-        let (default_url, protocol, default_env, requires_key) = match cfg.provider {
-            ProviderKind::OpenAi => (
-                "https://api.openai.com/v1",
-                WireProtocol::OpenAiChat,
-                Some("OPENAI_API_KEY"),
-                true,
-            ),
-            ProviderKind::Anthropic => (
-                "https://api.anthropic.com/v1",
-                WireProtocol::AnthropicMessages,
-                Some("ANTHROPIC_API_KEY"),
-                true,
-            ),
-            ProviderKind::Gemini => (
-                "https://generativelanguage.googleapis.com/v1beta",
-                WireProtocol::GeminiGenerateContent,
-                Some("GEMINI_API_KEY"),
-                true,
-            ),
-            ProviderKind::OpenRouter => (
-                "https://openrouter.ai/api/v1",
-                WireProtocol::OpenAiChat,
-                Some("OPENROUTER_API_KEY"),
-                true,
-            ),
-            ProviderKind::Ollama => (
-                "http://127.0.0.1:11434/v1",
-                WireProtocol::OpenAiChat,
-                Some("OLLAMA_API_KEY"),
-                false,
-            ),
-            ProviderKind::LmStudio => (
-                "http://127.0.0.1:1234/v1",
-                WireProtocol::OpenAiChat,
-                Some("LMSTUDIO_API_KEY"),
-                false,
-            ),
-            ProviderKind::OpenAiCompatible => (
-                "http://127.0.0.1:8000/v1",
-                WireProtocol::OpenAiChat,
-                Some("OPENAI_API_KEY"),
-                false,
-            ),
-        };
+        let (default_url, protocol, default_env, default_requires_key) =
+            provider_defaults(cfg.provider);
 
         let base_url = cfg
             .base_url
             .clone()
             .unwrap_or_else(|| default_url.to_string())
+            .trim()
             .trim_end_matches('/')
             .to_string();
 
-        let api_key_env = cfg
+        // 自定义端点严禁静默回落读取默认服务商密钥环境变量，防止凭据外泄。
+        let is_custom_base =
+            cfg.provider == ProviderKind::OpenAiCompatible || base_url != default_url;
+        let explicit_env = cfg
             .api_key_env
-            .clone()
-            .or_else(|| default_env.map(str::to_string));
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (api_key_env, requires_api_key) = if is_custom_base {
+            let requires_key =
+                !matches!(cfg.provider, ProviderKind::Ollama | ProviderKind::LmStudio);
+            (explicit_env, requires_key)
+        } else {
+            (
+                explicit_env.or_else(|| default_env.map(str::to_string)),
+                default_requires_key,
+            )
+        };
 
         let wire_model = normalize_wire_model(cfg.provider, &cfg.model);
 
@@ -295,7 +323,7 @@ impl ProviderEndpoint {
             base_url,
             wire_model,
             api_key_env,
-            requires_api_key: requires_key,
+            requires_api_key,
             timeout: cfg.api_timeout,
         }
     }
@@ -308,6 +336,9 @@ impl ProviderEndpoint {
                 format!("ready (`{var}` set)")
             }
             Ok(None) => "local/no-key required".to_string(),
+            Err(ProviderError::CustomBaseUrlRequiresApiKeyEnv { .. }) => {
+                "missing (`--api-key-env` required for custom base_url)".to_string()
+            }
             Err(_) => {
                 let var = self.api_key_env.as_deref().unwrap_or("API_KEY");
                 format!("missing (`{var}` not set)")
@@ -316,6 +347,10 @@ impl ProviderEndpoint {
     }
 
     pub fn resolve_api_key(&self) -> Result<Option<String>, ProviderError> {
+        let (default_url, ..) = provider_defaults(self.kind);
+        let is_custom_base = self.kind == ProviderKind::OpenAiCompatible
+            || self.base_url.trim().trim_end_matches('/') != default_url;
+
         if let Some(var) = &self.api_key_env {
             if let Ok(val) = env::var(var) {
                 let trimmed = val.trim();
@@ -323,8 +358,8 @@ impl ProviderEndpoint {
                     return Ok(Some(trimmed.to_string()));
                 }
             }
-            // Gemini 同时兼容常见的 `GOOGLE_API_KEY` 环境变量。
-            if self.kind == ProviderKind::Gemini && var == "GEMINI_API_KEY" {
+            // 仅在官方默认 Gemini 端点兼容 `GOOGLE_API_KEY` 回落，避免自定义网关隐式带出其它密钥。
+            if !is_custom_base && self.kind == ProviderKind::Gemini && var == "GEMINI_API_KEY" {
                 if let Ok(val) = env::var("GOOGLE_API_KEY") {
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
@@ -335,6 +370,12 @@ impl ProviderEndpoint {
         }
 
         if self.requires_api_key {
+            if is_custom_base && self.api_key_env.is_none() {
+                return Err(ProviderError::CustomBaseUrlRequiresApiKeyEnv {
+                    provider: self.kind.as_str().to_string(),
+                    base_url: self.base_url.clone(),
+                });
+            }
             Err(ProviderError::MissingApiKey {
                 env_var: self
                     .api_key_env
@@ -423,6 +464,8 @@ impl HttpProvider {
         let agent: Agent = Agent::config_builder()
             .timeout_global(Some(endpoint.timeout))
             .http_status_as_error(false)
+            // 显式禁用 3xx 自动重定向，防止 SSRF 与凭据泄漏。
+            .max_redirects(0)
             .build()
             .into();
         Self {
@@ -433,7 +476,7 @@ impl HttpProvider {
         }
     }
 
-    pub(crate) fn with_streaming(mut self, cfg: &RuntimeConfig) -> Self {
+    pub fn with_streaming(mut self, cfg: &RuntimeConfig) -> Self {
         self.stream = Some(stream::Options {
             require_usage: cfg.max_cost_usd.is_some(),
         });
@@ -449,7 +492,7 @@ impl HttpProvider {
         url: &str,
         extra_headers: &[(&str, &str)],
         payload: &Value,
-        stream: Option<stream::Sink<'_>>,
+        stream: Option<(stream::Format, stream::Sink<'_>)>,
     ) -> Result<Value, ProviderError> {
         let body_bytes = serde_json::to_vec(payload)
             .map_err(|err| ProviderError::MalformedResponse(format!("encode request: {err}")))?;
@@ -477,7 +520,7 @@ impl HttpProvider {
             .map_err(|err| ProviderError::Transport(err.to_string()))?;
 
         let status = resp.status().as_u16();
-        if let Some(sink) = stream {
+        if let Some((format, sink)) = stream {
             let mime = resp
                 .headers()
                 .get("content-type")
@@ -486,7 +529,12 @@ impl HttpProvider {
                 .unwrap_or_default()
                 .trim();
             if resp.status().is_success() && mime.eq_ignore_ascii_case("text/event-stream") {
-                return stream::read(resp.body_mut().as_reader(), sink);
+                return match format {
+                    stream::Format::OpenAiChat => stream::read(resp.body_mut().as_reader(), sink),
+                    stream::Format::AnthropicMessages => {
+                        stream::read_anthropic(resp.body_mut().as_reader(), sink)
+                    }
+                };
             }
         }
         let text = resp
@@ -495,6 +543,14 @@ impl HttpProvider {
             .map_err(|err| ProviderError::Transport(format!("read response body: {err}")))?;
 
         if !(200..300).contains(&status) {
+            if (300..400).contains(&status) {
+                return Err(ProviderError::HttpStatus {
+                    status,
+                    detail:
+                        "HTTP redirects are disabled (fail-closed to prevent SSRF/credential leak)"
+                            .to_string(),
+                });
+            }
             let detail = extract_error_detail(&text);
             if status == 429 {
                 return Err(ProviderError::RateLimited { status, detail });
@@ -529,23 +585,47 @@ impl HttpProvider {
             headers.push(("X-Title", "freehand-box"));
         }
 
-        let json = self.post_json(&url, &headers, &payload, self.stream.as_ref().map(|_| sink))?;
+        let json = self.post_json(
+            &url,
+            &headers,
+            &payload,
+            self.stream
+                .as_ref()
+                .map(|_| (stream::Format::OpenAiChat, sink)),
+        )?;
         if let Some(options) = &self.stream {
             options.check_usage(&json["usage"])?;
         }
         parse_openai_response(&json)
     }
 
-    fn complete_anthropic(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+    fn complete_anthropic(
+        &self,
+        request: &ChatRequest,
+        sink: stream::Sink<'_>,
+    ) -> Result<ChatResponse, ProviderError> {
         let url = format!("{}/messages", self.endpoint.base_url);
-        let payload = build_anthropic_payload(&self.endpoint.wire_model, request);
+        let mut payload = build_anthropic_payload(&self.endpoint.wire_model, request);
+        if self.stream.is_some() {
+            payload["stream"] = json!(true);
+        }
 
         let mut headers = vec![("anthropic-version", ANTHROPIC_VERSION)];
         if let Some(ref key) = self.api_key {
             headers.push(("x-api-key", key.as_str()));
         }
 
-        let json = self.post_json(&url, &headers, &payload, None)?;
+        let json = self.post_json(
+            &url,
+            &headers,
+            &payload,
+            self.stream
+                .as_ref()
+                .map(|_| (stream::Format::AnthropicMessages, sink)),
+        )?;
+        if let Some(options) = &self.stream {
+            options.check_anthropic_usage(&json["usage"])?;
+        }
         parse_anthropic_response(&json)
     }
 
@@ -589,7 +669,9 @@ impl ModelProvider for HttpProvider {
             WireProtocol::OpenAiChat => {
                 self.complete_openai(request, stream::Sink { emit, cancel })
             }
-            WireProtocol::AnthropicMessages => self.complete_anthropic(request),
+            WireProtocol::AnthropicMessages => {
+                self.complete_anthropic(request, stream::Sink { emit, cancel })
+            }
             WireProtocol::GeminiGenerateContent => self.complete_gemini(request),
         }
     }
@@ -1470,5 +1552,183 @@ mod tests {
                 .as_deref(),
             Some("Checked workspace.")
         );
+    }
+
+    #[test]
+    fn blocks_default_key_fallback_on_custom_base_url_and_disables_http_redirects() {
+        // 1. 自定义 base_url 未显式指定 api_key_env 时必须 Fail-Closed，严禁回落 OPENAI_API_KEY / ANTHROPIC_API_KEY
+        for (provider, url) in [
+            (None, "https://proxy.example/v1"),
+            (Some(ProviderKind::OpenAi), "https://proxy.example/v1"),
+            (Some(ProviderKind::Anthropic), "https://proxy.example/v1"),
+            (Some(ProviderKind::Gemini), "https://proxy.example/v1beta"),
+            (Some(ProviderKind::OpenRouter), "https://proxy.example/v1"),
+            (
+                Some(ProviderKind::OpenAiCompatible),
+                "http://127.0.0.1:8000/v1",
+            ),
+        ] {
+            let cfg = RuntimeConfig::load(ConfigOverrides {
+                provider,
+                base_url: Some(url.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+            let ep = ProviderEndpoint::from_config(&cfg);
+            assert_eq!(
+                ep.api_key_env, None,
+                "custom base_url `{url}` must not inherit default env var"
+            );
+            assert!(matches!(
+                ep.resolve_api_key(),
+                Err(ProviderError::CustomBaseUrlRequiresApiKeyEnv { .. })
+            ));
+            assert!(ep.auth_status_summary().contains("--api-key-env"));
+        }
+
+        // 显式指定 api_key_env 后允许自定义端点解析指定变量（不回落默认密钥）
+        let custom_with_env = RuntimeConfig::load(ConfigOverrides {
+            provider: Some(ProviderKind::OpenAi),
+            base_url: Some("https://proxy.example/v1".to_string()),
+            api_key_env: Some("FREEHAND_BOX_CUSTOM_TEST_KEY".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let ep = ProviderEndpoint::from_config(&custom_with_env);
+        assert_eq!(
+            ep.api_key_env.as_deref(),
+            Some("FREEHAND_BOX_CUSTOM_TEST_KEY")
+        );
+        assert!(matches!(
+            ep.resolve_api_key(),
+            Err(ProviderError::MissingApiKey { ref env_var, .. }) if env_var == "FREEHAND_BOX_CUSTOM_TEST_KEY"
+        ));
+
+        // 2. 官方默认端点（含尾斜杠）保持原有默认环境变量行为
+        let default_openai = RuntimeConfig::load(ConfigOverrides {
+            provider: Some(ProviderKind::OpenAi),
+            base_url: Some("https://api.openai.com/v1/".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            ProviderEndpoint::from_config(&default_openai)
+                .api_key_env
+                .as_deref(),
+            Some("OPENAI_API_KEY")
+        );
+
+        // 本地 Ollama 自定义地址不回落 OLLAMA_API_KEY，且保持无密钥可用
+        let local_ollama = RuntimeConfig::load(ConfigOverrides {
+            provider: Some(ProviderKind::Ollama),
+            base_url: Some("http://127.0.0.1:22434/v1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let ollama_ep = ProviderEndpoint::from_config(&local_ollama);
+        assert_eq!(ollama_ep.api_key_env, None);
+        assert_eq!(ollama_ep.resolve_api_key(), Ok(None));
+
+        // 3. ureq 客户端必须显式禁用 3xx 自动重定向，绝不向 Location 目标发起二次请求
+        let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        trap.set_nonblocking(true).unwrap();
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = redirect_listener.accept().unwrap();
+            let _ = read_full_http_request(&mut sock);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        });
+
+        let provider = HttpProvider::with_key(
+            ProviderEndpoint {
+                kind: ProviderKind::OpenAi,
+                protocol: WireProtocol::OpenAiChat,
+                base_url: format!("http://127.0.0.1:{redirect_port}/v1"),
+                wire_model: "gpt-4.1".to_string(),
+                api_key_env: None,
+                requires_api_key: false,
+                timeout: Duration::from_secs(5),
+            },
+            Some("secret-token".to_string()),
+        );
+        let err = provider.complete(&sample_chat_request()).unwrap_err();
+        srv.join().unwrap();
+        assert!(matches!(
+            err,
+            ProviderError::HttpStatus { status: 302, ref detail } if detail.contains("redirect")
+        ));
+        assert!(
+            matches!(trap.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "HTTP client must not follow 3xx redirect to trap server"
+        );
+    }
+
+    #[test]
+    fn streams_anthropic_messages_before_second_delta() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = RuntimeConfig::load(ConfigOverrides {
+            provider: Some(ProviderKind::Anthropic),
+            base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+            api_key_env: Some("FREEHAND_BOX_UNUSED_KEY".to_string()),
+            api_timeout_secs: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+        let provider =
+            HttpProvider::with_key(ProviderEndpoint::from_config(&cfg), Some("k".to_string()))
+                .with_streaming(&cfg);
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let request = read_full_http_request(&mut sock);
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["stream"], true);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            sock.write_all(
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            sock.write_all(
+                b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+        });
+        let mut parts = Vec::new();
+        let resp = provider
+            .complete_with_events(
+                &sample_chat_request(),
+                &mut |ev| {
+                    if let ChatEvent::TextDelta(t) = ev {
+                        parts.push(t.to_owned());
+                        if parts.len() == 1 {
+                            tx.send(()).unwrap();
+                        }
+                    }
+                },
+                None,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(parts, ["Hello ", "world"]);
+        assert_eq!(resp.text, "Hello world");
     }
 }

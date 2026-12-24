@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-v0.5.0%20Ready-brightgreen.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.6.0%20Ready-brightgreen.svg)](#roadmap)
 
 <br/>
 
@@ -78,8 +78,11 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
   - OS-level kernel hardening across all three platforms (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup), **Linux Landlock LSM** (workspace RW / system RO confinement), and **macOS Seatbelt** (`/usr/bin/sandbox-exec`: workspace RW + credential/keychain read deny), while keeping `#![forbid(unsafe_code)]` across the entire crate.
   - Every `run` / `acp` session records structured JSONL events under `.freehand-box/sessions/<id>.jsonl` (or `--audit-log <path>`), inspectable offline via `freehand-box replay list` and `freehand-box replay --only-blocked`.
 - **Standard Agent Client Protocol (`freehand-box acp`) for IDEs & Unattended Automation**
-  - Speaks ACP v1 JSON-RPC 2.0 over stdio (`stdout` strictly reserved for ACP messages, diagnostics on `stderr`): supports `initialize`, `session/new`, `session/load` (persistent session resume & history replay), multi-turn `session/prompt`, real-time `session/update` (`agent_message_chunk`, opt-in `--stream` Chat Completions SSE deltas, public-only `agent_thought_chunk`, `tool_call`/`tool_call_update`, and `usage_update` with context & USD cost), live `session/cancel`, `session/set_config_option` (`model` + model-gated `thought_level`), and interactive `session/request_permission`.
-  - Honors `--non-interactive`, `--extra-read-root` / `extra_read_roots` (read-only allowed, writes denied and reported cleanly without waiting for terminal input), explicit Fail-Closed stdio MCP allowlisting (`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`), `--max-cost`, and OS kernel isolation without changing `run`.
+  - Speaks ACP v1 JSON-RPC 2.0 over stdio (`stdout` strictly reserved for ACP messages, diagnostics on `stderr`): supports `initialize`, `session/new`, `session/load` (persistent session resume & history replay), multi-turn `session/prompt`, real-time `session/update` (`agent_message_chunk`, opt-in `--stream` Chat Completions & Anthropic Messages SSE deltas, public-only `agent_thought_chunk`, `tool_call`/`tool_call_update`, and `usage_update` with context & USD cost), live `session/cancel`, `session/set_config_option` (`model` + model-gated `thought_level`), and interactive `session/request_permission`.
+  - Honors `--non-interactive`, `--extra-read-root` / `extra_read_roots` (read-only allowed, writes denied and reported cleanly without waiting for terminal input), explicit Fail-Closed stdio MCP allowlisting (`--allow-mcp <NAME=CMD>` / `[[mcp_allowlist]]`) with OS process-tree cleanup (Windows Job Object / Unix process group, zero orphan grandchildren on cancel or exit), `--max-cost`, and OS kernel isolation.
+- **Transport & Credential Hardening (`v0.6.0`)**
+  - Custom `--base-url` / `[provider].base_url` endpoints never silently fall back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`; explicit `--api-key-env` is required (Fail-Closed).
+  - HTTP clients explicitly disable automatic 3xx redirects (`max_redirects(0)`) to prevent SSRF and credential leakage.
 
 ---
 
@@ -118,8 +121,11 @@ freehand-box policy test "Remove-Item -Recurse -Force ./src"
 # 3. Execute a command through sandbox + approval gate + OS kernel isolation + native PTY
 freehand-box exec --os-sandbox strict -- "cargo test --lib"
 
-# 4. Run a sandboxed FreeHand session with hard USD cap & automatic JSONL audit trail
-freehand-box run --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "Fix the failing unit test"
+# 4. Run a sandboxed FreeHand session with hard USD cap, real-time streaming & JSONL audit trail
+freehand-box run --stream --workspace . --max-cost 0.50 --model claude-sonnet-4-5 "Fix the failing unit test"
+
+# Custom OpenAI-compatible gateway (explicit --api-key-env is required, fail-closed):
+freehand-box run --stream --base-url https://gateway.example/v1 --api-key-env MY_GATEWAY_KEY --model gpt-4.1 "Summarize changes"
 
 # Zero-cost local Ollama model:
 freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "Summarize this repo"
@@ -134,10 +140,54 @@ freehand-box replay --only-blocked
 
 # 6. Connect from an editor, IDE, or automation client via ACP v1 over stdio
 freehand-box acp --max-cost 0.50
-# Opt in to incremental replies on Chat Completions endpoints supporting SSE and include_usage:
+# Opt in to incremental replies on Chat Completions or Anthropic Messages SSE endpoints:
 freehand-box acp --stream --provider openai --model gpt-4.1
 # Unattended ACP mode with an approved read-only directory outside workspace:
 freehand-box acp --non-interactive --extra-read-root /path/to/docs --max-cost 0.50
+```
+
+### IDE ACP Setup (Copy & Paste)
+
+#### Zed (`settings.json`)
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "type": "custom",
+      "command": "freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
+```
+
+#### VS Code (ACP Client extension `formulahendry.vscode-acp`, `.vscode/settings.json` or User `settings.json`)
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "command": "freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
+```
+
+#### JetBrains (`~/.jetbrains/acp.json` on macOS/Linux, `%USERPROFILE%\.jetbrains\acp.json` on Windows)
+
+Use the absolute path to `freehand-box` because JetBrains GUI processes inherit a restricted `PATH`.
+
+```json
+{
+  "agent_servers": {
+    "freehand-box": {
+      "command": "/absolute/path/to/freehand-box",
+      "args": ["acp", "--stream", "--max-cost", "0.50"]
+    }
+  }
+}
 ```
 
 ### Example `.freehand-box.toml` Policy
@@ -180,6 +230,7 @@ timeout_ms = 5000
 - [x] **M3 — 3-OS Kernel Isolation, Audit Replay & Package Distribution**: Windows Job Object (`KILL_ON_JOB_CLOSE`), Linux Landlock LSM, and macOS Seatbelt (`sandbox-exec`) kernel hardening (`--os-sandbox`), structured JSONL session audit trails with offline `freehand-box replay`, 1-line `install.sh` / `install.ps1`, crates.io, and `winget` / `scoop` / Homebrew manifests.
 - [x] **M4 — Standard ACP v1 over stdio & Self-Contained Static Windows CRT**: `freehand-box acp` (`initialize`, `session/new`, multi-turn `session/prompt`, `session/update`, live `session/cancel`, `session/request_permission`), unattended `--non-interactive` + `extra_read_roots` write-redirection enforcement, and static MSVC CRT (`+crt-static`) for zero-DLL Windows x64/ARM64 portability.
 - [x] **M5 — Full ACP Client UX & Fail-Closed Stdio MCP (`v0.5.0`)**: Opt-in `acp --stream` SSE deltas, public-only `agent_thought_chunk`, `usage_update` context/cost reporting, `configOptions` + `session/set_config_option` (`model` & model-gated `thought_level`), persistent `session/load` resume/replay, and explicit allowlisted stdio MCP servers (`--allow-mcp` / `[[mcp_allowlist]]`).
+- [x] **M6 — Transport Hardening, `run --stream` & MCP Process-Tree Cleanup (`v0.6.0`)**: Fail-Closed custom `base_url` requiring explicit `--api-key-env` (zero default key fallback), disabled 3xx HTTP redirects (`max_redirects(0)`), real-time `run --stream` (Chat Completions & Anthropic Messages SSE) with Ctrl+C safe cleanup, Windows Job Object / Unix process-group confinement for allowlisted stdio MCP servers, and ready-to-copy Zed / VS Code / JetBrains ACP snippets.
 
 ---
 
