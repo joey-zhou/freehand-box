@@ -73,7 +73,7 @@ flowchart LR
 - **原汁原味 FreeHand 极简主循环（`freehand-box run`）**
   - 约 200 词极简系统提示词、单一 `shell` 工具与模型自管上下文修剪（`manage_context`），同时支持单次任务与交互式多轮 REPL。
 - **一行串联外部安全钩子 SPI（`--hook-preset`）**
-  - 支持 `--hook-preset hookwall`（JSON `stdin`/`stdout`）与 `--hook-preset shield-onnx-bi`（严格限制 `127.0.0.1:18090/scan` 回环 HTTP，配合 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)），亦可自定义 `--hook-cmd` / `--hook-url`；钩子不可达、超时或响应异常一律 Fail-Closed 拒绝执行。
+  - 支持 `--hook-preset hookwall`（JSON `stdin`/`stdout`）与 `--hook-preset shield-onnx-bi`（严格限制 `127.0.0.1:18090/scan` 回环 HTTP，配合 [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi)），亦可自定义 `--hook-cmd` / `--hook-url`；钩子不可达、超时或响应异常一律 Fail-Closed 拒绝执行。
 - **三端 OS 级内核沙盒加固与 JSONL 离线复盘（`--os-sandbox`、`replay`）**
   - 支持 `--os-sandbox auto|strict|off`：**Windows Job Object**（`KILL_ON_JOB_CLOSE` 原子回收子孙进程树）、**Linux Landlock LSM**（仅工作区与 `/tmp` 可写、系统目录只读）与 **macOS Seatbelt**（`/usr/bin/sandbox-exec`：仅工作区/临时目录可写并阻断 SSH/AWS/钥匙串/浏览器凭据读取），全仓维持 `#![forbid(unsafe_code)]`。
   - 每次 `run` / `acp` 会话自动将完整轨迹追加落盘至 `.freehand-box/sessions/<id>.jsonl`（支持 `--audit-log` / `--no-audit`），可通过 `freehand-box replay list` 与 `freehand-box replay --only-blocked` 离线复盘审计。
@@ -240,7 +240,7 @@ timeout_ms = 5000
 | :--- | :--- | :--- |
 | **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **FreeHand 安全沙盒运行时**（原生 Windows ConPTY、工作区白名单、Job Object / Landlock、`--max-cost` 硬熔断、JSONL 复盘） | `<5MB` `#![forbid(unsafe_code)]` Rust 单二进制 + Fail-Closed SPI |
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **PC 端 AI 编程代理实时防火墙**（Claude Code / Cursor / Codex / OpenCode；`<1ms` 隐形 `U+E0000` 解码、ChainDrop、幻觉包） | 支持通过 `--hook-preset hookwall` 一行串联 |
-| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏安全护栏**（`scrcpy` 60fps WebCodecs HUD、MCP 无障碍树、黑屏保险箱） | 共享 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)（`127.0.0.1:18090/scan`）本机回环协议 |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏安全护栏**（`scrcpy` 60fps WebCodecs HUD、MCP 无障碍树、黑屏保险箱） | 共享 [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi)（`127.0.0.1:18090/scan`）本机回环协议 |
 
 ---
 

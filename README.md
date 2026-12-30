@@ -33,7 +33,7 @@ However, adopting upstream `freehand-ai` on real developer machines exposes thre
 | **Execution Safety & Sandbox** | Explicitly warns *"Freehand has no sandbox: the model's commands run with your permissions and nothing asks first"* | **Safe-by-default workspace allowlist** (blocks `..`, cross-drive, symlink/junction escapes) + **inline red-border approval gate** for destructive commands, secret paths (`.env`, `~/.ssh`, `~/.aws`, browser stores), and hidden Unicode (`U+E0000`) injection |
 | **Budget Governance** | Passive context/cost/time display meter only | **Live Compact Context/Cost/Time HUD + Hard USD Circuit Breaker (`--max-cost`)** enforced before every model request |
 | **Windows & Distribution** | Python 3.10+ & Unix PTY; requires WSL on Windows | **Single `<5MB` native Rust binary** (`<10ms` doctor ready, zero Python, **native Windows 10/11 ConPTY without WSL2**, plus macOS & Linux PTY) |
-| **Security Hook Ecosystem** | Standalone prompt loop | **Pluggable Pre-Exec Security Hook SPI** — one-flag chaining to [`hookwall`](https://github.com/joey-zhou/hookwall) (`--hook-preset hookwall`) or local CPU ONNX classifiers such as [`shield-onnx-bi`](https://github.com/joey-zhou/shield-onnx-bi) (`--hook-preset shield-onnx-bi`), Fail-Closed by default |
+| **Security Hook Ecosystem** | Standalone prompt loop | **Pluggable Pre-Exec Security Hook SPI** — one-flag chaining to [`hookwall`](https://github.com/joey-zhou/hookwall) (`--hook-preset hookwall`) or local CPU ONNX classifiers such as [`shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi) (`--hook-preset shield-onnx-bi`), Fail-Closed by default |
 | **Model & Gateway Flexibility** | Core API-key providers | Unified OpenAI / Anthropic / Gemini / OpenRouter / **Local Ollama & LM Studio** & custom OpenAI-compatible gateways (`ureq` + `rustls`, zero `tokio`/OpenSSL) |
 
 > **Independent Community Project Notice**: `freehand-box` is an independent community Rust implementation inspired by the FreeHand paper and [`microsoft/FreeHand`](https://github.com/microsoft/FreeHand) (not affiliated with Microsoft or Microsoft Research). It preserves the minimalist FreeHand agent loop while adding cross-platform sandboxing, hard cost limits, and native Windows ConPTY support.
@@ -73,7 +73,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 - **Faithful FreeHand Minimalist Loop (`freehand-box run`)**
   - ~200-word system prompt, single `shell` tool, and model-managed context pruning/compaction (`manage_context`) in both single-shot and interactive REPL modes.
 - **One-Line External Security Hook SPI (`--hook-preset`)**
-  - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1:18090/scan` HTTP paired with [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
+  - Chain `--hook-preset hookwall` (JSON `stdin`/`stdout`) or `--hook-preset shield-onnx-bi` (strictly loopback `127.0.0.1:18090/scan` HTTP paired with [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi)), or custom `--hook-cmd` / `--hook-url`. Fail-Closed whenever an enabled hook is unreachable, times out, or returns malformed JSON.
 - **OS Kernel Isolation & Offline JSONL Audit Replay (`--os-sandbox`, `replay`)**
   - OS-level kernel hardening across all three platforms (`--os-sandbox auto|strict|off`): **Windows Job Object** (`KILL_ON_JOB_CLOSE` atomic process-tree cleanup), **Linux Landlock LSM** (workspace RW / system RO confinement), and **macOS Seatbelt** (`/usr/bin/sandbox-exec`: workspace RW + credential/keychain read deny), while keeping `#![forbid(unsafe_code)]` across the entire crate.
   - Every `run` / `acp` session records structured JSONL events under `.freehand-box/sessions/<id>.jsonl` (or `--audit-log <path>`), inspectable offline via `freehand-box replay list` and `freehand-box replay --only-blocked`.
@@ -240,7 +240,7 @@ timeout_ms = 5000
 | :--- | :--- | :--- |
 | **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **Sandboxed FreeHand Runtime** (Native Windows ConPTY, workspace jail, Job Object / Landlock, `--max-cost` hard breaker, JSONL replay) | `<5MB` `#![forbid(unsafe_code)]` Rust binary + Fail-Closed SPI |
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **Desktop AI Coding Agent Firewall** (Claude Code / Cursor / Codex / OpenCode; `<1ms` `U+E0000` decode, ChainDrop, Slopsquatting) | Chainable in one flag via `--hook-preset hookwall` |
-| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android AI Agent Guardrail** (`scrcpy` 60fps WebCodecs HUD, MCP UI tree, Protected App Vault) | Shared loopback [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (`127.0.0.1:18090/scan`) contract |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android AI Agent Guardrail** (`scrcpy` 60fps WebCodecs HUD, MCP UI tree, Protected App Vault) | Shared loopback [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi) (`127.0.0.1:18090/scan`) contract |
 
 ---
 

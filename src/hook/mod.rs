@@ -1,4 +1,4 @@
-//! 外部安全钩子 SPI（预留对接 `hookwall` 与 `joey-zhou/shield-onnx-bi`）。
+//! 外部安全钩子 SPI（预留对接 `hookwall` 与 `zzq980308/shield-onnx-bi`）。
 //!
 //! 所有已启用的外部钩子一律遵循 Fail-Closed：进程不可达、超时、非零退出、
 //! 非 2xx HTTP 状态码或非法 JSON 响应都会返回错误，由沙盒拒绝放行。
