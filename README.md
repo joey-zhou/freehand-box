@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#quick-start)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#architecture-overview)
-[![Status](https://img.shields.io/badge/Status-v0.6.0%20Ready-brightgreen.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/Status-v0.7.0%20Ready-brightgreen.svg)](#roadmap)
 
 <br/>
 
@@ -83,6 +83,10 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace path-jail r
 - **Transport & Credential Hardening (`v0.6.0`)**
   - Custom `--base-url` / `[provider].base_url` endpoints never silently fall back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`; explicit `--api-key-env` is required (Fail-Closed).
   - HTTP clients explicitly disable automatic 3xx redirects (`max_redirects(0)`) to prevent SSRF and credential leakage.
+- **Safe File Checkpoints, Atomic `/undo` & Durable `resume` (`v0.7.0`, aligned with `FreeHand v0.2.2` File Undo & Resume)**
+  - Before executing shell or MCP tools, captures lightweight content-addressed workspace snapshots under `.freehand-box/checkpoints/` (git-ignored; pure-Rust SHA-256, `10 MiB` per-file limit, `100 MiB` per-turn capture budget, `100` checkpoints max per session).
+  - `freehand-box undo [--session <ID>] [--steps <N>] [--dry-run]` (and interactive `/undo [--dry-run] [STEPS]`) strictly separates newly created files (deleted on rollback) from pre-existing files such as `.env` (restored to exact original bytes; oversized/budget-skipped existing files are never deleted), with symlink refusal and SHA-256 integrity checks.
+  - Persists every tool call before execution and every tool result immediately after execution to `.freehand-box/sessions/<id>.session.json`. List saved runs with `freehand-box sessions` and continue interrupted, failed, or budget-halted runs via `freehand-box resume <session-id>` without re-running completed tool calls or wasting tokens.
 
 ---
 
@@ -134,11 +138,19 @@ freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "S
 freehand-box run --workspace . --max-cost 0.50 --hook-preset hookwall "Refactor parser"
 freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "Refactor parser"
 
-# 5. Replay recorded JSONL session audit trails offline
+# 5. Inspect saved sessions and resume an interrupted / failed / budget-halted run
+freehand-box sessions
+freehand-box resume <session-id> --max-cost 1.00
+
+# 6. Preview or atomically roll back file checkpoints (preserves pre-existing files like .env)
+freehand-box undo --dry-run
+freehand-box undo --steps 1
+
+# 7. Replay recorded JSONL session audit trails offline
 freehand-box replay list
 freehand-box replay --only-blocked
 
-# 6. Connect from an editor, IDE, or automation client via ACP v1 over stdio
+# 8. Connect from an editor, IDE, or automation client via ACP v1 over stdio
 freehand-box acp --max-cost 0.50
 # Opt in to incremental replies on Chat Completions or Anthropic Messages SSE endpoints:
 freehand-box acp --stream --provider openai --model gpt-4.1
@@ -231,6 +243,7 @@ timeout_ms = 5000
 - [x] **M4 — Standard ACP v1 over stdio & Self-Contained Static Windows CRT**: `freehand-box acp` (`initialize`, `session/new`, multi-turn `session/prompt`, `session/update`, live `session/cancel`, `session/request_permission`), unattended `--non-interactive` + `extra_read_roots` write-redirection enforcement, and static MSVC CRT (`+crt-static`) for zero-DLL Windows x64/ARM64 portability.
 - [x] **M5 — Full ACP Client UX & Fail-Closed Stdio MCP (`v0.5.0`)**: Opt-in `acp --stream` SSE deltas, public-only `agent_thought_chunk`, `usage_update` context/cost reporting, `configOptions` + `session/set_config_option` (`model` & model-gated `thought_level`), persistent `session/load` resume/replay, and explicit allowlisted stdio MCP servers (`--allow-mcp` / `[[mcp_allowlist]]`).
 - [x] **M6 — Transport Hardening, `run --stream` & MCP Process-Tree Cleanup (`v0.6.0`)**: Fail-Closed custom `base_url` requiring explicit `--api-key-env` (zero default key fallback), disabled 3xx HTTP redirects (`max_redirects(0)`), real-time `run --stream` (Chat Completions & Anthropic Messages SSE) with Ctrl+C safe cleanup, Windows Job Object / Unix process-group confinement for allowlisted stdio MCP servers, and ready-to-copy Zed / VS Code / JetBrains ACP snippets.
+- [x] **M7 — Safe File Undo & Durable Session Resume (`v0.7.0`, aligned with `FreeHand v0.2.2`)**: Content-addressed workspace checkpoints (`10 MiB`/file, `100 MiB`/turn, `100` max/session, pure-Rust SHA-256) with `undo`/`/undo` + `--dry-run` (deletes newly created files, restores pre-existing files such as `.env` without accidental deletion), tool-step durable `sessions` + `resume <session-id>` continuation across network errors / Ctrl+C / budget halts, and Windows CI MCP process-tree test hardening.
 
 ---
 

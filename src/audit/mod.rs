@@ -117,9 +117,14 @@ impl AuditWriter {
     /// 在工作区 `.freehand-box/sessions/` 下自动创建新会话审计文件。
     pub fn create_in_workspace(workspace: &Path) -> Result<Self, AuditError> {
         let session_id = generate_session_id();
+        Self::open_in_workspace(workspace, &session_id)
+    }
+
+    /// 在工作区 `.freehand-box/sessions/` 下按指定会话 ID 打开或追加审计文件。
+    pub fn open_in_workspace(workspace: &Path, session_id: &str) -> Result<Self, AuditError> {
         let dir = default_sessions_dir(workspace);
         let path = dir.join(format!("{session_id}.jsonl"));
-        Self::open_path(path, session_id)
+        Self::open_path(path, session_id.to_string())
     }
 
     /// 在指定路径打开或创建 JSONL 审计文件。

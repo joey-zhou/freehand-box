@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::audit::{preview_output, AuditEvent, AuditWriter};
+use crate::checkpoint::CheckpointStore;
 use crate::isolation::OsSandboxMode;
 use crate::mcp::{McpToolHost, NoopMcpHost};
-use crate::meter::{BudgetExceeded, BudgetMeter, TokenUsage};
+use crate::meter::{BudgetExceeded, BudgetMeter, MeterSnapshot, TokenUsage};
 use crate::provider::{
     estimate_request_tokens, ChatEvent, ChatRequest, Message, MessageRole, ModelProvider,
     ProviderError, ReasoningEffort, ToolCall, ToolSpec,
@@ -105,6 +106,43 @@ pub enum StopReason {
     Completed,
     MaxTurnsReached,
     Cancelled,
+}
+
+/// 持久化会话生命周期状态（供 `sessions` / `resume` 追踪中断与超预算原因）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Running,
+    Completed,
+    Interrupted,
+    BudgetHalted,
+    Error,
+    MaxTurnsReached,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::BudgetHalted => "budget_halted",
+            Self::Error => "error",
+            Self::MaxTurnsReached => "max_turns_reached",
+        }
+    }
+}
+
+/// 主循环断点持久化回调：每步工具调用前后与轮次变更时即时落盘，支持无损续跑。
+pub trait SessionPersistence {
+    fn on_state_changed(
+        &mut self,
+        harness: &HarnessSnapshot,
+        meter: &MeterSnapshot,
+        pending_tool_call: Option<&ToolCall>,
+        status: SessionStatus,
+        last_error: Option<&str>,
+    );
 }
 
 /// 单轮调用后的上下文占用与费用快照（区分上下文占用与单次请求 Token，并标注真实上报或估算来源）。
@@ -210,6 +248,7 @@ pub struct FreeHandSession {
     messages: Vec<Message>,
     opts: HarnessOptions,
     reasoning_effort: ReasoningEffort,
+    checkpoints: Option<CheckpointStore>,
     tool_executions: usize,
     sandbox_denials: usize,
     context_prunes: usize,
@@ -229,10 +268,23 @@ impl FreeHandSession {
             messages: Vec::new(),
             opts,
             reasoning_effort: ReasoningEffort::Default,
+            checkpoints: None,
             tool_executions: 0,
             sandbox_denials: 0,
             context_prunes: 0,
         }
+    }
+
+    pub fn set_checkpoint_store(&mut self, store: Option<CheckpointStore>) {
+        self.checkpoints = store;
+    }
+
+    pub fn checkpoint_store(&self) -> Option<&CheckpointStore> {
+        self.checkpoints.as_ref()
+    }
+
+    pub fn checkpoint_store_mut(&mut self) -> Option<&mut CheckpointStore> {
+        self.checkpoints.as_mut()
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -339,19 +391,217 @@ impl FreeHandSession {
         meter: &mut BudgetMeter,
         gate: &mut dyn ApprovalGate,
         hud_out: &mut W,
-        mut audit: Option<&mut AuditWriter>,
+        audit: Option<&mut AuditWriter>,
         observer: &mut dyn HarnessObserver,
         mcp_host: &mut dyn McpToolHost,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<RunOutcome, HarnessError> {
-        self.messages.push(Message::user(user_prompt));
+        self.run_prompt_with_persistence(
+            user_prompt,
+            provider,
+            sandbox,
+            runner,
+            meter,
+            gate,
+            hud_out,
+            audit,
+            observer,
+            mcp_host,
+            None,
+            cancel,
+        )
+    }
 
+    /// 带工具级断点持久化与可选检查点的主循环入口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prompt_with_persistence<W: Write>(
+        &mut self,
+        user_prompt: &str,
+        provider: &dyn ModelProvider,
+        sandbox: &SandboxEngine,
+        runner: &dyn ShellRunner,
+        meter: &mut BudgetMeter,
+        gate: &mut dyn ApprovalGate,
+        hud_out: &mut W,
+        audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+        mcp_host: &mut dyn McpToolHost,
+        mut persistence: Option<&mut dyn SessionPersistence>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.messages.push(Message::user(user_prompt));
+        if let Some(p) = persistence.as_deref_mut() {
+            p.on_state_changed(
+                &self.snapshot(),
+                &meter.snapshot(),
+                None,
+                SessionStatus::Running,
+                None,
+            );
+        }
+        self.run_loop(
+            provider,
+            sandbox,
+            runner,
+            meter,
+            gate,
+            hud_out,
+            audit,
+            observer,
+            mcp_host,
+            persistence,
+            cancel,
+        )
+    }
+
+    /// 从持久化断点恢复会话：修复悬空未完成的 tool_call 配对，保留全部已完成结果且不重复调用模型。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_persistence<W: Write>(
+        &mut self,
+        extra_prompt: Option<&str>,
+        pending_hint: Option<&ToolCall>,
+        provider: &dyn ModelProvider,
+        sandbox: &SandboxEngine,
+        runner: &dyn ShellRunner,
+        meter: &mut BudgetMeter,
+        gate: &mut dyn ApprovalGate,
+        hud_out: &mut W,
+        audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+        mcp_host: &mut dyn McpToolHost,
+        mut persistence: Option<&mut dyn SessionPersistence>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.repair_dangling_tool_calls(pending_hint);
+        if let Some(prompt) = extra_prompt {
+            self.messages.push(Message::user(prompt));
+        } else if self
+            .messages
+            .last()
+            .is_some_and(|m| m.role == MessageRole::Assistant && m.tool_calls.is_empty())
+        {
+            let last_text = self
+                .messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            return Ok(RunOutcome {
+                final_text: last_text,
+                turns: meter.turns(),
+                tool_executions: self.tool_executions,
+                sandbox_denials: self.sandbox_denials,
+                context_prunes: self.context_prunes,
+                spent_usd: meter.spent_usd(),
+                stop_reason: StopReason::Completed,
+            });
+        }
+        if self.messages.is_empty() {
+            return Ok(RunOutcome {
+                final_text: String::new(),
+                turns: meter.turns(),
+                tool_executions: self.tool_executions,
+                sandbox_denials: self.sandbox_denials,
+                context_prunes: self.context_prunes,
+                spent_usd: meter.spent_usd(),
+                stop_reason: StopReason::Completed,
+            });
+        }
+        if let Some(p) = persistence.as_deref_mut() {
+            p.on_state_changed(
+                &self.snapshot(),
+                &meter.snapshot(),
+                None,
+                SessionStatus::Running,
+                None,
+            );
+        }
+        self.run_loop(
+            provider,
+            sandbox,
+            runner,
+            meter,
+            gate,
+            hud_out,
+            audit,
+            observer,
+            mcp_host,
+            persistence,
+            cancel,
+        )
+    }
+
+    /// 补齐因进程强杀/硬中断留下的未配对 `tool_call`，严禁修改或重跑已落盘的工具结果。
+    fn repair_dangling_tool_calls(&mut self, pending_hint: Option<&ToolCall>) -> usize {
+        let Some(last_assistant_idx) = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::Assistant)
+        else {
+            return 0;
+        };
+        if self.messages[last_assistant_idx].tool_calls.is_empty() {
+            return 0;
+        }
+        // 仅当末尾 assistant 之后只有 Tool 消息（无新 User 发言）时才补配对。
+        if self.messages[last_assistant_idx + 1..]
+            .iter()
+            .any(|m| m.role != MessageRole::Tool)
+        {
+            return 0;
+        }
+
+        let answered: std::collections::HashSet<String> = self.messages[last_assistant_idx + 1..]
+            .iter()
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        let expected = self.messages[last_assistant_idx].tool_calls.clone();
+        let mut repaired = 0usize;
+        for call in expected {
+            if answered.contains(&call.id) {
+                continue;
+            }
+            let detail = if pending_hint.is_some_and(|h| h.id == call.id) {
+                "[INTERRUPTED BEFORE COMPLETION: previous run stopped while executing this tool call]"
+            } else {
+                "[INTERRUPTED BEFORE COMPLETION: previous run stopped before this tool call started]"
+            };
+            self.messages
+                .push(Message::tool_result(call.id, call.name, detail));
+            repaired += 1;
+        }
+        repaired
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_loop<W: Write>(
+        &mut self,
+        provider: &dyn ModelProvider,
+        sandbox: &SandboxEngine,
+        runner: &dyn ShellRunner,
+        meter: &mut BudgetMeter,
+        gate: &mut dyn ApprovalGate,
+        hud_out: &mut W,
+        mut audit: Option<&mut AuditWriter>,
+        observer: &mut dyn HarnessObserver,
+        mcp_host: &mut dyn McpToolHost,
+        mut persistence: Option<&mut dyn SessionPersistence>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunOutcome, HarnessError> {
         let mut last_text = String::new();
         let mut active_tools = self.tools.clone();
         active_tools.extend(mcp_host.tool_specs());
 
         for _ in 0..self.opts.max_turns {
             if is_cancelled(cancel.as_deref()) {
+                if let Some(p) = persistence.as_deref_mut() {
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::Interrupted,
+                        None,
+                    );
+                }
                 return Ok(self.cancelled_outcome(last_text, meter));
             }
 
@@ -374,28 +624,56 @@ impl FreeHandSession {
                         estimated_next_usd: exceeded.estimated_next_usd,
                     });
                 }
+                if let Some(p) = persistence.as_deref_mut() {
+                    let msg = exceeded.to_string();
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::BudgetHalted,
+                        Some(&msg),
+                    );
+                }
                 return Err(HarnessError::BudgetExceeded(exceeded));
             }
 
             // 2. 调用前沿或本地模型
             let mut streamed = false;
             let mut streamed_summary = false;
-            let resp = provider
-                .complete_with_events(
-                    &req,
-                    &mut |event| match event {
-                        ChatEvent::TextDelta(text) => {
-                            streamed = true;
-                            observer.on_assistant_text(text);
-                        }
-                        ChatEvent::ThoughtSummaryDelta(summary) => {
-                            streamed_summary = true;
-                            observer.on_thought_summary(summary);
-                        }
-                    },
-                    cancel.as_deref(),
-                )
-                .map_err(HarnessError::Provider)?;
+            let resp = match provider.complete_with_events(
+                &req,
+                &mut |event| match event {
+                    ChatEvent::TextDelta(text) => {
+                        streamed = true;
+                        observer.on_assistant_text(text);
+                    }
+                    ChatEvent::ThoughtSummaryDelta(summary) => {
+                        streamed_summary = true;
+                        observer.on_thought_summary(summary);
+                    }
+                },
+                cancel.as_deref(),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(p) = persistence.as_deref_mut() {
+                        let status = if is_cancelled(cancel.as_deref()) {
+                            SessionStatus::Interrupted
+                        } else {
+                            SessionStatus::Error
+                        };
+                        let msg = err.to_string();
+                        p.on_state_changed(
+                            &self.snapshot(),
+                            &meter.snapshot(),
+                            None,
+                            status,
+                            Some(&msg),
+                        );
+                    }
+                    return Err(HarnessError::Provider(err));
+                }
+            };
 
             // 3. 入账并刷新实时 HUD 与用量通知
             let reported_ctx = resp
@@ -461,6 +739,15 @@ impl FreeHandSession {
                     self.messages
                         .push(Message::assistant(resp.text, Vec::new()));
                 }
+                if let Some(p) = persistence.as_deref_mut() {
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::Interrupted,
+                        None,
+                    );
+                }
                 return Ok(self.cancelled_outcome(last_text, meter));
             }
 
@@ -468,6 +755,15 @@ impl FreeHandSession {
             if resp.tool_calls.is_empty() {
                 self.messages
                     .push(Message::assistant(resp.text, Vec::new()));
+                if let Some(p) = persistence.as_deref_mut() {
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::Completed,
+                        None,
+                    );
+                }
                 return Ok(RunOutcome {
                     final_text: last_text,
                     turns: meter.turns(),
@@ -489,10 +785,20 @@ impl FreeHandSession {
                         estimated_next_usd: exceeded.estimated_next_usd,
                     });
                 }
+                if let Some(p) = persistence.as_deref_mut() {
+                    let msg = exceeded.to_string();
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::BudgetHalted,
+                        Some(&msg),
+                    );
+                }
                 return Err(HarnessError::BudgetExceeded(exceeded));
             }
 
-            // 5. 记录助手工具调用并按序经过沙盒审批 + 原生 PTY / 已授权 MCP 执行
+            // 5. 记录助手工具调用并按序经过沙盒审批 + 检查点快照 + 原生 PTY / 已授权 MCP 执行
             let calls = resp.tool_calls;
             self.messages
                 .push(Message::assistant(resp.text, calls.clone()));
@@ -507,10 +813,30 @@ impl FreeHandSession {
                         call.name,
                         "[CANCELLED BY CLIENT]".to_string(),
                     ));
+                    if let Some(p) = persistence.as_deref_mut() {
+                        p.on_state_changed(
+                            &self.snapshot(),
+                            &meter.snapshot(),
+                            None,
+                            SessionStatus::Interrupted,
+                            None,
+                        );
+                    }
                     continue;
                 }
 
-                match self.dispatch_tool_call(
+                // 执行前先落盘待执行调用记录，确保强杀/断网后能精确识别中断点。
+                if let Some(p) = persistence.as_deref_mut() {
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        Some(&call),
+                        SessionStatus::Running,
+                        None,
+                    );
+                }
+
+                let dispatch_res = self.dispatch_tool_call(
                     &call,
                     sandbox,
                     runner,
@@ -521,27 +847,82 @@ impl FreeHandSession {
                     observer,
                     mcp_host,
                     cancel.clone(),
-                )? {
-                    ToolDispatch::Output(output) => {
+                );
+                match dispatch_res {
+                    Ok(ToolDispatch::Output(output)) => {
                         self.messages
                             .push(Message::tool_result(call.id, call.name, output));
+                        if let Some(p) = persistence.as_deref_mut() {
+                            p.on_state_changed(
+                                &self.snapshot(),
+                                &meter.snapshot(),
+                                None,
+                                SessionStatus::Running,
+                                None,
+                            );
+                        }
                     }
-                    ToolDispatch::Cancelled => {
+                    Ok(ToolDispatch::Cancelled) => {
                         cancelled_mid_turn = true;
                         self.messages.push(Message::tool_result(
                             call.id,
                             call.name,
                             "[CANCELLED BY CLIENT]".to_string(),
                         ));
+                        if let Some(p) = persistence.as_deref_mut() {
+                            p.on_state_changed(
+                                &self.snapshot(),
+                                &meter.snapshot(),
+                                None,
+                                SessionStatus::Interrupted,
+                                None,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(p) = persistence.as_deref_mut() {
+                            let status = if matches!(err, HarnessError::Pty(PtyError::Cancelled)) {
+                                SessionStatus::Interrupted
+                            } else {
+                                SessionStatus::Error
+                            };
+                            let msg = err.to_string();
+                            p.on_state_changed(
+                                &self.snapshot(),
+                                &meter.snapshot(),
+                                Some(&call),
+                                status,
+                                Some(&msg),
+                            );
+                        }
+                        return Err(err);
                     }
                 }
             }
 
             if cancelled_mid_turn {
+                if let Some(p) = persistence.as_deref_mut() {
+                    p.on_state_changed(
+                        &self.snapshot(),
+                        &meter.snapshot(),
+                        None,
+                        SessionStatus::Interrupted,
+                        None,
+                    );
+                }
                 return Ok(self.cancelled_outcome(last_text, meter));
             }
         }
 
+        if let Some(p) = persistence {
+            p.on_state_changed(
+                &self.snapshot(),
+                &meter.snapshot(),
+                None,
+                SessionStatus::MaxTurnsReached,
+                None,
+            );
+        }
         Ok(RunOutcome {
             final_text: last_text,
             turns: meter.turns(),
@@ -587,7 +968,7 @@ impl FreeHandSession {
                 self.execute_context_tool(call, audit, observer),
             )),
             other if mcp_host.has_tool(other) => {
-                Ok(self.execute_mcp_tool(call, mcp_host, observer, cancel))
+                Ok(self.execute_mcp_tool(call, mcp_host, hud_out, observer, cancel))
             }
             other => {
                 let raw_in = serde_json::from_str::<Value>(&call.arguments_json)
@@ -602,10 +983,11 @@ impl FreeHandSession {
         }
     }
 
-    fn execute_mcp_tool(
+    fn execute_mcp_tool<W: Write>(
         &mut self,
         call: &ToolCall,
         mcp_host: &mut dyn McpToolHost,
+        hud_out: &mut W,
         observer: &mut dyn HarnessObserver,
         cancel: Option<Arc<AtomicBool>>,
     ) -> ToolDispatch {
@@ -651,15 +1033,40 @@ impl FreeHandSession {
             }
         };
 
+        let pending_ckpt = match self.checkpoints.as_ref() {
+            Some(store) => match store.capture_before(&call.id, &call.name) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    let msg = format!(
+                        "[CHECKPOINT ERROR] refusing to run `{}` without checkpoint: {err}",
+                        call.name
+                    );
+                    observer.on_tool_start(&call.id, &call.name, &parsed);
+                    observer.on_tool_finished(
+                        &call.id,
+                        &call.name,
+                        false,
+                        &msg,
+                        &json!({ "error": msg }),
+                    );
+                    return ToolDispatch::Output(msg);
+                }
+            },
+            None => None,
+        };
+
         observer.on_tool_start(&call.id, &call.name, &parsed);
         observer.on_tool_in_progress(&call.id);
 
-        match mcp_host.call_tool(
+        let call_res = mcp_host.call_tool(
             &call.name,
             &parsed,
             self.opts.command_timeout,
             cancel.as_deref(),
-        ) {
+        );
+        self.commit_pending_checkpoint(pending_ckpt, hud_out);
+
+        match call_res {
             Ok(output) => {
                 self.tool_executions += 1;
                 let succeeded = !output.is_error;
@@ -813,6 +1220,26 @@ impl FreeHandSession {
                     });
                 }
 
+                let pending_ckpt = match self.checkpoints.as_ref() {
+                    Some(store) => match store.capture_before(&call.id, &approved_cmd) {
+                        Ok(p) => Some(p),
+                        Err(err) => {
+                            let msg = format!(
+                                "[CHECKPOINT ERROR] refusing to execute shell command without checkpoint: {err}"
+                            );
+                            observer.on_tool_finished(
+                                &call.id,
+                                "shell",
+                                false,
+                                &msg,
+                                &json!({ "error": msg }),
+                            );
+                            return Ok(ToolDispatch::Output(msg));
+                        }
+                    },
+                    None => None,
+                };
+
                 observer.on_tool_in_progress(&call.id);
 
                 let req = ExecRequest::new(
@@ -828,7 +1255,11 @@ impl FreeHandSession {
                 )
                 .with_cancel(cancel);
 
-                let result = match runner.run(&req) {
+                let run_res = runner.run(&req);
+                // 即便中途超时、出错或被 Ctrl+C 取消，也立即提交已产生的文件变动以便 `/undo` 原子回滚。
+                self.commit_pending_checkpoint(pending_ckpt, hud_out);
+
+                let result = match run_res {
                     Ok(res) => res,
                     Err(PtyError::Cancelled) => {
                         observer.on_tool_finished(
@@ -902,6 +1333,38 @@ impl FreeHandSession {
                     }),
                 );
                 Ok(ToolDispatch::Output(text))
+            }
+        }
+    }
+
+    fn commit_pending_checkpoint<W: Write>(
+        &mut self,
+        pending: Option<crate::checkpoint::PendingCheckpoint>,
+        hud_out: &mut W,
+    ) {
+        let (Some(pending), Some(store)) = (pending, self.checkpoints.as_mut()) else {
+            return;
+        };
+        match store.commit_after(pending) {
+            Ok(Some(sum)) => {
+                let _ = writeln!(
+                    hud_out,
+                    "[checkpoint #{}] captured {} file change(s) ({} created, {} modified/deleted, {} skipped) — use `/undo` to revert",
+                    sum.id,
+                    sum.changed_files,
+                    sum.created_files,
+                    sum.modified_or_deleted_files,
+                    sum.skipped_files
+                );
+                let _ = hud_out.flush();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = writeln!(
+                    hud_out,
+                    "[checkpoint warning] failed to persist checkpoint: {err}"
+                );
+                let _ = hud_out.flush();
             }
         }
     }
@@ -1498,5 +1961,178 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Completed);
         assert_eq!(runner.commands(), vec!["echo safe_edit"]);
+    }
+
+    #[test]
+    fn persists_tool_steps_and_resumes_without_reexecuting_completed_calls() {
+        let ws = TempWorkspace::create();
+        let jail = WorkspaceJail::new(&ws.0, &[], &[]).unwrap();
+        let sandbox = SandboxEngine::new(jail, vec![], Some("pwsh".to_string()), None);
+        let runner = StubRunner::new();
+
+        struct RecordingPersistence {
+            snapshots: Vec<(Option<String>, SessionStatus, usize)>,
+        }
+        impl SessionPersistence for RecordingPersistence {
+            fn on_state_changed(
+                &mut self,
+                harness: &HarnessSnapshot,
+                _meter: &MeterSnapshot,
+                pending_tool_call: Option<&ToolCall>,
+                status: SessionStatus,
+                _last_error: Option<&str>,
+            ) {
+                self.snapshots.push((
+                    pending_tool_call.map(|c| c.id.clone()),
+                    status,
+                    harness.messages.len(),
+                ));
+            }
+        }
+
+        // 第 1 次运行：先完成 1 次 tool call（c1）并落盘结果，随后第 2 次模型请求模拟网络失败
+        let failing_provider = ScriptedProvider::new(vec![ChatResponse {
+            text: String::new(),
+            reasoning_summary: None,
+            tool_calls: vec![ToolCall {
+                id: "c1".to_string(),
+                name: "shell".to_string(),
+                arguments_json: r#"{"command":"cat main.rs"}"#.to_string(),
+            }],
+            usage: TokenUsage {
+                input_tokens: 200,
+                cached_input_tokens: 0,
+                output_tokens: 40,
+            },
+            stop_reason: Some("tool_use".to_string()),
+        }]);
+        let opts = HarnessOptions {
+            workspace: ws.0.clone(),
+            extra_read_roots: Vec::new(),
+            os_sandbox: OsSandboxMode::Off,
+            command_timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            max_response_tokens: 512,
+            max_turns: 10,
+            use_color: false,
+        };
+        let mut session = FreeHandSession::new(opts.clone(), "pwsh", Some(1.0));
+        let mut meter = BudgetMeter::new("claude-sonnet-4-5", Some(1.0), None).unwrap();
+        let mut gate_buf = Vec::new();
+        let mut gate = DenyAllGate::new(&mut gate_buf, false);
+        let mut hud_buf = Vec::new();
+        let mut observer = NoopObserver;
+        let mut mcp = NoopMcpHost;
+        let mut rec = RecordingPersistence {
+            snapshots: Vec::new(),
+        };
+
+        let err = session
+            .run_prompt_with_persistence(
+                "Inspect main.rs",
+                &failing_provider,
+                &sandbox,
+                &runner,
+                &mut meter,
+                &mut gate,
+                &mut hud_buf,
+                None,
+                &mut observer,
+                &mut mcp,
+                Some(&mut rec),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, HarnessError::Provider(_)));
+        assert_eq!(runner.commands(), vec!["cat main.rs"]);
+        // 核验执行前已记录 pending=Some("c1")，执行后记录 pending=None，最后标为 Error
+        assert!(rec
+            .snapshots
+            .iter()
+            .any(|(pending, status, _)| pending.as_deref() == Some("c1")
+                && *status == SessionStatus::Running));
+        assert!(rec
+            .snapshots
+            .iter()
+            .any(|(pending, status, msgs)| pending.is_none()
+                && *status == SessionStatus::Running
+                && *msgs == 3));
+        assert_eq!(rec.snapshots.last().unwrap().1, SessionStatus::Error);
+
+        // 从快照恢复：模拟还残留一个未完成的 c2，确认只补 c2 的中断结果而不重跑 c1
+        let mut snap = session.snapshot();
+        snap.messages.push(Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "c_done".to_string(),
+                    name: "shell".to_string(),
+                    arguments_json: r#"{"command":"echo done"}"#.to_string(),
+                },
+                ToolCall {
+                    id: "c_interrupted".to_string(),
+                    name: "shell".to_string(),
+                    arguments_json: r#"{"command":"echo lost"}"#.to_string(),
+                },
+            ],
+        ));
+        snap.messages
+            .push(Message::tool_result("c_done", "shell", "ALREADY_SAVED"));
+        let meter_snap = meter.snapshot();
+
+        let mut resumed = FreeHandSession::new(opts, "pwsh", Some(1.0));
+        resumed.restore_snapshot(snap);
+        let mut resumed_meter = BudgetMeter::new("claude-sonnet-4-5", Some(1.0), None).unwrap();
+        resumed_meter.restore_snapshot(meter_snap);
+        let pending_hint = ToolCall {
+            id: "c_interrupted".to_string(),
+            name: "shell".to_string(),
+            arguments_json: r#"{"command":"echo lost"}"#.to_string(),
+        };
+        let resume_provider = ScriptedProvider::new(vec![ChatResponse {
+            text: "Resumed and finished.".to_string(),
+            reasoning_summary: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                output_tokens: 20,
+            },
+            stop_reason: Some("end_turn".to_string()),
+        }]);
+        let mut rec2 = RecordingPersistence {
+            snapshots: Vec::new(),
+        };
+        let out = resumed
+            .resume_with_persistence(
+                None,
+                Some(&pending_hint),
+                &resume_provider,
+                &sandbox,
+                &runner,
+                &mut resumed_meter,
+                &mut gate,
+                &mut hud_buf,
+                None,
+                &mut observer,
+                &mut mcp,
+                Some(&mut rec2),
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.stop_reason, StopReason::Completed);
+        assert_eq!(out.final_text, "Resumed and finished.");
+        // c1 未被重新执行！
+        assert_eq!(runner.commands(), vec!["cat main.rs"]);
+        assert!(resumed
+            .messages()
+            .iter()
+            .any(|m| m.content == "ALREADY_SAVED"));
+        assert!(resumed
+            .messages()
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c_interrupted")
+                && m.content.contains("INTERRUPTED BEFORE COMPLETION")));
+        assert_eq!(rec2.snapshots.last().unwrap().1, SessionStatus::Completed);
     }
 }

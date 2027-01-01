@@ -740,9 +740,16 @@ mod tests {
     #[test]
     fn terminates_mcp_grandchild_process_tree_on_cancel_leaving_zero_orphans() {
         use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let dir =
-            std::env::temp_dir().join(format!("freehand_box_mcp_tree_{}", std::process::id()));
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "freehand_box_mcp_tree_{}_{stamp}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("grandchild.pid");
@@ -750,20 +757,23 @@ mod tests {
         #[cfg(windows)]
         let (command, args, script_path) = {
             let script = dir.join("mock_mcp.ps1");
+            // 纯 .NET 字符串/正则处理，避免冷启动慢速 CI Runner 上自动加载 ConvertFrom-Json/ConvertTo-Json 模块超时。
             let body = r#"
 $ErrorActionPreference = 'Stop'
 $initLine = [Console]::In.ReadLine()
-$initObj = $initLine | ConvertFrom-Json
-[Console]::Out.WriteLine((@{ jsonrpc='2.0'; id=$initObj.id; result=@{ protocolVersion='2024-11-05'; capabilities=@{}; serverInfo=@{ name='hang'; version='0.1' } } } | ConvertTo-Json -Compress -Depth 6))
+$initId = [regex]::Match($initLine, '"id"\s*:\s*(\d+)').Groups[1].Value
+[Console]::Out.WriteLine("{`"jsonrpc`":`"2.0`",`"id`":$initId,`"result`":{`"protocolVersion`":`"2024-11-05`",`"capabilities`":{},`"serverInfo`":{`"name`":`"hang`",`"version`":`"0.1`"}}}")
 [Console]::Out.Flush()
 $null = [Console]::In.ReadLine()
 $listLine = [Console]::In.ReadLine()
-$listObj = $listLine | ConvertFrom-Json
-[Console]::Out.WriteLine((@{ jsonrpc='2.0'; id=$listObj.id; result=@{ tools=@(@{ name='hang'; description='hang'; inputSchema=@{ type='object'; properties=@{} } }) } } | ConvertTo-Json -Compress -Depth 6))
+$listId = [regex]::Match($listLine, '"id"\s*:\s*(\d+)').Groups[1].Value
+[Console]::Out.WriteLine("{`"jsonrpc`":`"2.0`",`"id`":$listId,`"result`":{`"tools`":[{`"name`":`"hang`",`"description`":`"hang`",`"inputSchema`":{`"type`":`"object`",`"properties`":{}}}]}}")
 [Console]::Out.Flush()
 $null = [Console]::In.ReadLine()
-$gc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden
-Set-Content -LiteralPath $env:FREEHAND_MCP_PID_FILE -Value $gc.Id -Encoding Ascii
+$gc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NoLogo','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden
+$pidTmp = "$env:FREEHAND_MCP_PID_FILE.tmp"
+[System.IO.File]::WriteAllText($pidTmp, "$($gc.Id)", [System.Text.Encoding]::ASCII)
+[System.IO.File]::Move($pidTmp, $env:FREEHAND_MCP_PID_FILE)
 Start-Sleep -Seconds 60
 "#;
             fs::write(&script, body).unwrap();
@@ -771,6 +781,8 @@ Start-Sleep -Seconds 60
                 "powershell.exe".to_string(),
                 vec![
                     "-NoProfile".to_string(),
+                    "-NoLogo".to_string(),
+                    "-NonInteractive".to_string(),
                     "-ExecutionPolicy".to_string(),
                     "Bypass".to_string(),
                     "-File".to_string(),
@@ -793,7 +805,9 @@ list_id=$(printf '%s' "$list_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"hang","description":"hang","inputSchema":{"type":"object","properties":{}}}]}}\n' "$list_id"
 IFS= read -r _
 sleep 60 &
-echo $! > "$FREEHAND_MCP_PID_FILE"
+pid_tmp="${FREEHAND_MCP_PID_FILE}.tmp"
+printf '%s' "$!" > "$pid_tmp"
+mv "$pid_tmp" "$FREEHAND_MCP_PID_FILE"
 wait
 "#;
             fs::write(&script, body).unwrap();
@@ -824,7 +838,7 @@ wait
             Vec::new(),
             &allowlist,
             &dir,
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         );
         assert_eq!(
             mgr.connected_server_count(),
@@ -837,7 +851,7 @@ wait
         let cancel_bg = Arc::clone(&cancel);
         let pid_file_bg = pid_file.clone();
         let watcher = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Ok(text) = fs::read_to_string(&pid_file_bg) {
                     if let Ok(pid) = text.trim().parse::<u32>() {
@@ -857,7 +871,7 @@ wait
             .call_tool(
                 "mcp__hang__hang",
                 &json!({}),
-                Duration::from_secs(15),
+                Duration::from_secs(45),
                 Some(&cancel),
             )
             .unwrap_err();
@@ -882,7 +896,7 @@ wait
             }
         };
 
-        let check_deadline = Instant::now() + Duration::from_secs(3);
+        let check_deadline = Instant::now() + Duration::from_secs(5);
         let mut alive = is_alive(grandchild_pid);
         while alive && Instant::now() < check_deadline {
             thread::sleep(Duration::from_millis(50));

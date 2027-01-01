@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#快速开始)
 [![Binary](https://img.shields.io/badge/Release%20Binary-%3C5MB%20Static-brightgreen.svg)](#总体架构)
-[![Status](https://img.shields.io/badge/Status-v0.6.0%20就绪-brightgreen.svg)](#路线图)
+[![Status](https://img.shields.io/badge/Status-v0.7.0%20就绪-brightgreen.svg)](#路线图)
 
 <br/>
 
@@ -83,6 +83,10 @@ flowchart LR
 - **传输与凭据安全加固（`v0.6.0`）**
   - 配置自定义 `--base-url` / `[provider].base_url` 时严禁静默回落读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`，未显式指定 `--api-key-env` 时直接 Fail-Closed 报错。
   - HTTP 客户端显式禁用 3xx 自动重定向（`max_redirects(0)`），防止 SSRF 与凭据泄漏。
+- **安全文件检查点、原子 `/undo` 与断点续跑 `resume`（`v0.7.0`，对齐 `FreeHand v0.2.2` File Undo & Resume）**
+  - 每次执行写/改文件工具前，自动在 `.freehand-box/checkpoints/`（已在 `.gitignore` 中忽略）捕获轻量内容寻址快照（纯 Rust SHA-256、单文件 `10 MiB` 上限、单轮 `100 MiB` 捕获预算、单会话最多保留 `100` 个检查点）。
+  - `freehand-box undo [--session <ID>] [--steps <N>] [--dry-run]`（及交互命令 `/undo [--dry-run] [STEPS]`）严格区分「本轮新建文件（回滚删除）」与「本轮前已存在文件（回滚恢复原字节，绝不误删 `.env` 等既有文件；超限跳过文件亦绝不误删）」，并强制校验工作区边界、拒绝符号链接与校验对象哈希。
+  - 每步工具调用执行前先原子落盘调用记录，执行后立刻落盘结果至 `.freehand-box/sessions/<id>.session.json`；支持 `freehand-box sessions` 查看历史状态，以及 `freehand-box resume <session-id>` 直接沿用已完成工具结果续跑中断、报错或超预算会话，不重复消耗 Token。
 
 ---
 
@@ -134,11 +138,19 @@ freehand-box run --workspace . --provider ollama --model ollama/qwen2.5-coder "�
 freehand-box run --workspace . --max-cost 0.50 --hook-preset hookwall "重构解析器"
 freehand-box run --workspace . --max-cost 0.50 --hook-preset shield-onnx-bi "重构解析器"
 
-# 5. 离线复盘会话 JSONL 审计日志
+# 5. 查看已保存会话并断点续跑中断/报错/超预算任务（沿用已完成工具结果）
+freehand-box sessions
+freehand-box resume <session-id> --max-cost 1.00
+
+# 6. 预览或原子回滚文件检查点（严格保护 .env 等既有文件不被误删）
+freehand-box undo --dry-run
+freehand-box undo --steps 1
+
+# 7. 离线复盘会话 JSONL 审计日志
 freehand-box replay list
 freehand-box replay --only-blocked
 
-# 6. 通过标准 ACP v1（stdio）接入编辑器、IDE 或自动化客户端
+# 8. 通过标准 ACP v1（stdio）接入编辑器、IDE 或自动化客户端
 freehand-box acp --max-cost 0.50
 # 在支持 SSE 的 Chat Completions 或 Anthropic Messages 端点上启用逐段输出：
 freehand-box acp --stream --provider openai --model gpt-4.1
@@ -231,6 +243,7 @@ timeout_ms = 5000
 - [x] **M4 — 标准 ACP v1（stdio）接入与 Windows 静态 CRT 零 DLL 依赖**：新增 `freehand-box acp`（`initialize` / `session/new` / 多轮 `session/prompt` / `session/update` / 实时 `session/cancel` / `session/request_permission`），强化 `--non-interactive` + `extra_read_roots` 写重定向拦截，并为 Windows x64/ARM64 开启静态 CRT（`+crt-static`）彻底摆脱 `vcruntime140.dll` 外部依赖。
 - [x] **M5 — ACP 完整交互能力与白名单 stdio MCP（`v0.5.0`）**：支持 `acp --stream` SSE 流式正文、公开推理摘要 `agent_thought_chunk`、`usage_update` 上下文/费用上报、`configOptions` + `session/set_config_option`（客户端切模型与按模型开放的 `thought_level`）、`session/load` 重启恢复与历史回放，以及默认 Fail-Closed 的白名单 stdio MCP 服务接入（`--allow-mcp` / `[[mcp_allowlist]]`）。
 - [x] **M6 — 传输安全加固、`run --stream` 与 MCP 进程树回收（`v0.6.0`）**：自定义 `base_url` 必须显式指定 `--api-key-env`（严禁回落默认密钥变量），显式禁用 HTTP 3xx 自动重定向（`max_redirects(0)`），新增 `run --stream` 实时流式输出（Chat Completions & Anthropic Messages SSE）与 Ctrl+C 安全中断清理，白名单 stdio MCP 纳入 Windows Job Object / Unix 进程组生命周期管理，并补充 Zed / VS Code / JetBrains 一键 ACP 配置段。
+- [x] **M7 — 安全文件回滚 `/undo` 与断点续跑 `resume`（`v0.7.0`，对齐 `FreeHand v0.2.2`）**：新增内容寻址文件检查点（纯 Rust SHA-256、`10 MiB`/文件、`100 MiB`/轮、单会话 `100` 个上限）与 `undo` / `/undo`（含 `--dry-run` 预览，新建文件删除、`.env` 等既有文件恢复原内容），新增工具步级持久化 `sessions` + `resume <session-id>` 断点续跑（网络报错 / Ctrl+C / 预算熔断后不重跑已完成调用），并修复慢速 Windows CI 上 MCP 进程树测试偶发超时。
 
 ---
 

@@ -11,6 +11,7 @@ use freehand_box::acp::run_stdio_server_with_streaming;
 use freehand_box::audit::{
     list_session_digests, load_audit_records, render_replay, AuditEvent, AuditWriter,
 };
+use freehand_box::checkpoint::CheckpointStore;
 use freehand_box::config::{
     ApprovalMode, ConfigOverrides, HookConfig, McpAllowEntry, ProviderKind, RuntimeConfig,
     DEFAULT_HOOK_TIMEOUT_MS,
@@ -21,8 +22,9 @@ use freehand_box::harness::{
 };
 use freehand_box::hook::build_hook;
 use freehand_box::isolation::{probe_os_sandbox, run_isolate_trampoline, OsSandboxMode};
+use freehand_box::mcp::NoopMcpHost;
 use freehand_box::meter::BudgetMeter;
-use freehand_box::provider::{HttpProvider, ProviderEndpoint};
+use freehand_box::provider::{HttpProvider, ProviderEndpoint, ToolCall};
 use freehand_box::pty::{
     detect_shell, discover_available_shells, native_pty_backend_name, probe_native_pty,
     ExecRequest, NativePtyRunner, PtyError, ShellRunner,
@@ -30,6 +32,7 @@ use freehand_box::pty::{
 use freehand_box::sandbox::approval::{render_approval_box, DenyAllGate, TerminalApprovalGate};
 use freehand_box::sandbox::path_guard::WorkspaceJail;
 use freehand_box::sandbox::{AuthorizationOutcome, SandboxEngine, SandboxVerdict};
+use freehand_box::session::{generate_session_id, NewSessionParams, SessionStore};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -56,6 +59,22 @@ enum Command {
         prompt: Option<String>,
         opts: CliOptions,
         stream: bool,
+    },
+    Resume {
+        session_id: String,
+        prompt: Option<String>,
+        opts: CliOptions,
+        stream: bool,
+    },
+    Sessions {
+        as_json: bool,
+        opts: CliOptions,
+    },
+    Undo {
+        session_id: Option<String>,
+        steps: usize,
+        dry_run: bool,
+        opts: CliOptions,
     },
     Acp {
         opts: CliOptions,
@@ -182,6 +201,9 @@ fn parse_cli(args: &[String]) -> Result<Command, String> {
         "doctor" => parse_doctor(&args[1..]),
         "policy" => parse_policy(&args[1..]),
         "replay" => parse_replay(&args[1..]),
+        "sessions" => parse_sessions(&args[1..]),
+        "resume" => parse_resume(&args[1..]),
+        "undo" => parse_undo(&args[1..]),
         "exec" => parse_exec(&args[1..]),
         "run" => parse_run(&args[1..]),
         "acp" => parse_acp(&args[1..]),
@@ -438,6 +460,121 @@ fn parse_acp(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Acp { opts, stream })
+}
+
+fn parse_sessions(args: &[String]) -> Result<Command, String> {
+    let mut opts = CliOptions::default();
+    let mut as_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+            i += consumed;
+        } else {
+            return Err(format!("unknown option for `sessions`: {arg}"));
+        }
+    }
+
+    Ok(Command::Sessions { as_json, opts })
+}
+
+fn parse_resume(args: &[String]) -> Result<Command, String> {
+    let mut opts = CliOptions::default();
+    let mut stream = false;
+    let mut positional = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            positional.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if arg == "--stream" {
+            stream = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+                i += consumed;
+                continue;
+            }
+            return Err(format!("unknown option for `resume`: {arg}"));
+        }
+        positional.push(args[i].clone());
+        i += 1;
+    }
+
+    let Some(session_id) = positional.first().cloned() else {
+        return Err(
+            "`resume` requires a `<session-id>` (run `freehand-box sessions` to list saved sessions)"
+                .to_string(),
+        );
+    };
+    let prompt = if positional.len() > 1 {
+        Some(positional[1..].join(" "))
+    } else {
+        None
+    };
+
+    Ok(Command::Resume {
+        session_id,
+        prompt,
+        opts,
+        stream,
+    })
+}
+
+fn parse_undo(args: &[String]) -> Result<Command, String> {
+    let mut opts = CliOptions::default();
+    let mut session_id: Option<String> = None;
+    let mut steps = 1usize;
+    let mut dry_run = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--session" => {
+                session_id = Some(require_value(args, i, "--session")?.to_string());
+                i += 2;
+            }
+            "--steps" => {
+                let raw = require_value(args, i, "--steps")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer for `--steps`: `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("`--steps` must be >= 1".to_string());
+                }
+                steps = parsed;
+                i += 2;
+            }
+            _ => {
+                if let Some(consumed) = parse_common_option(args, i, &mut opts)? {
+                    i += consumed;
+                } else {
+                    return Err(format!("unknown option for `undo`: {arg}"));
+                }
+            }
+        }
+    }
+
+    Ok(Command::Undo {
+        session_id,
+        steps,
+        dry_run,
+        opts,
+    })
 }
 
 fn parse_common_option(
@@ -931,18 +1068,133 @@ fn handle_exec(command: String, opts: CliOptions) -> Result<ExitCode, String> {
     }
 }
 
-fn open_audit_writer(cfg: &RuntimeConfig) -> Result<Option<AuditWriter>, String> {
+fn open_audit_writer(cfg: &RuntimeConfig, session_id: &str) -> Result<Option<AuditWriter>, String> {
     if !cfg.audit_enabled {
         return Ok(None);
     }
     let writer = match &cfg.audit_log_path {
-        Some(path) => {
-            AuditWriter::open_path(path.clone(), format!("custom-{}", std::process::id()))
-        }
-        None => AuditWriter::create_in_workspace(&cfg.workspace),
+        Some(path) => AuditWriter::open_path(path.clone(), session_id.to_string()),
+        None => AuditWriter::open_in_workspace(&cfg.workspace, session_id),
     }
     .map_err(|err| err.to_string())?;
     Ok(Some(writer))
+}
+
+fn handle_sessions(as_json: bool, opts: CliOptions) -> Result<ExitCode, String> {
+    let (cfg, _) = load_config(opts)?;
+    let list = SessionStore::list(&cfg.workspace)?;
+    if as_json {
+        let encoded = serde_json::to_string_pretty(&list)
+            .map_err(|err| format!("serialize sessions JSON failed: {err}"))?;
+        println!("{encoded}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if list.is_empty() {
+        println!(
+            "No resumable sessions found under `{}`.",
+            cfg.workspace
+                .join(".freehand-box")
+                .join("sessions")
+                .display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Saved sessions (newest first):");
+    for s in list {
+        let cap = s
+            .max_cost_usd
+            .map(|c| format!("${c:.4}"))
+            .unwrap_or_else(|| "unlimited".to_string());
+        println!(
+            "  {} | {} | model={} | turns={} | ${:.4}/{} | ckpt={} | {}",
+            s.session_id,
+            s.status.as_str(),
+            s.model,
+            s.turns,
+            s.spent_usd,
+            cap,
+            s.checkpoints,
+            s.prompt_summary
+        );
+        if let Some(err) = s.last_error {
+            println!("      last_error: {err}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_undo(
+    session_id: Option<String>,
+    steps: usize,
+    dry_run: bool,
+    opts: CliOptions,
+) -> Result<ExitCode, String> {
+    let (cfg, _) = load_config(opts)?;
+    let target_session = match session_id {
+        Some(id) => id,
+        None => CheckpointStore::latest_session_id(&cfg.workspace)?.ok_or_else(|| {
+            "no file checkpoints found in this workspace; run a session first".to_string()
+        })?,
+    };
+    let mut store = CheckpointStore::open(&cfg.workspace, &target_session)?;
+    if dry_run {
+        let plan = store.preview_undo(steps)?;
+        print!("{}", plan.format_preview());
+    } else {
+        let report = store.apply_undo(steps)?;
+        print!("{}", report.format_summary());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_repl_undo(arg: &str, session: &mut FreeHandSession) {
+    let mut dry_run = false;
+    let mut steps = 1usize;
+    for tok in arg.split_whitespace() {
+        if tok == "--dry-run" || tok == "-n" {
+            dry_run = true;
+        } else if let Ok(n) = tok.parse::<usize>() {
+            if n == 0 {
+                eprintln!("[undo] steps must be >= 1");
+                return;
+            }
+            steps = n;
+        } else {
+            eprintln!("[undo] usage: /undo [--dry-run] [STEPS]");
+            return;
+        }
+    }
+
+    let Some(store) = session.checkpoint_store_mut() else {
+        eprintln!("[undo] checkpoints are disabled for this session");
+        return;
+    };
+    if dry_run {
+        match store.preview_undo(steps) {
+            Ok(plan) => eprint!("{}", plan.format_preview()),
+            Err(err) => eprintln!("[undo error] {err}"),
+        }
+    } else {
+        match store.apply_undo(steps) {
+            Ok(report) => eprint!("{}", report.format_summary()),
+            Err(err) => eprintln!("[undo error] {err}"),
+        }
+    }
+}
+
+fn install_ctrlc_handler() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_signal = Arc::clone(&cancel);
+    // 首次 Ctrl+C 触发优雅取消（终止 PTY、刷写断点与审计日志）；再次按下立即强制退出 130 防止网络读阻塞。
+    let _ = ctrlc::set_handler(move || {
+        if cancel_for_signal.swap(true, Ordering::AcqRel) {
+            std::process::exit(130);
+        }
+        let _ = io::stderr()
+            .write_all(b"\n[freehand-box] interrupting... (press Ctrl+C again to force exit)\n");
+        let _ = io::stderr().flush();
+    });
+    cancel
 }
 
 struct CliStreamObserver {
@@ -1007,19 +1259,10 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
         provider = provider.with_streaming(&cfg);
     }
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_for_signal = Arc::clone(&cancel);
-    // 首次 Ctrl+C 触发优雅取消（终止 PTY、刷写审计日志）；再次按下立即强制退出 130 防止网络读阻塞。
-    let _ = ctrlc::set_handler(move || {
-        if cancel_for_signal.swap(true, Ordering::AcqRel) {
-            std::process::exit(130);
-        }
-        let _ = io::stderr()
-            .write_all(b"\n[freehand-box] interrupting... (press Ctrl+C again to force exit)\n");
-        let _ = io::stderr().flush();
-    });
+    let cancel = install_ctrlc_handler();
+    let session_id = generate_session_id();
 
-    let mut audit = open_audit_writer(&cfg)?;
+    let mut audit = open_audit_writer(&cfg, &session_id)?;
     if let Some(ref mut w) = audit {
         let _ = w.record(AuditEvent::SessionStart {
             workspace: cfg.workspace.display().to_string(),
@@ -1046,12 +1289,15 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
         cfg.max_cost_usd,
     );
 
+    let checkpoints = CheckpointStore::open(&cfg.workspace, &session_id)?;
+    session.set_checkpoint_store(Some(checkpoints));
+
     let audit_hint = audit
         .as_ref()
         .map(|w| format!(" audit={}", w.path().display()))
         .unwrap_or_default();
     eprintln!(
-        "[freehand-box v{VERSION}] provider={} model={} shell={} os_sandbox={} stream={} workspace={}{audit_hint}",
+        "[freehand-box v{VERSION}] session={session_id} provider={} model={} shell={} os_sandbox={} stream={} workspace={}{audit_hint}",
         provider.endpoint().kind.as_str(),
         provider.endpoint().wire_model,
         shell_label,
@@ -1064,9 +1310,20 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
     let interactive_approval = cfg.approval_mode == ApprovalMode::Interactive && stdin_is_tty;
 
     if let Some(task) = prompt {
+        let mut store = SessionStore::create(NewSessionParams {
+            workspace: &cfg.workspace,
+            session_id: session_id.clone(),
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            max_cost_usd: cfg.max_cost_usd,
+            prompt: &task,
+            harness: session.snapshot(),
+            meter: meter.snapshot(),
+        })?;
         return run_single_prompt(
             &mut session,
-            &task,
+            Some(&task),
+            None,
             &provider,
             &sandbox,
             &runner,
@@ -1076,6 +1333,7 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
             stream,
             &cancel,
             audit.as_mut(),
+            &mut store,
         );
     }
 
@@ -1086,7 +1344,20 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
         );
     }
 
-    eprintln!("Interactive FreeHand session ready. Type your task, `:hud`, or `:quit`.");
+    let mut store = SessionStore::create(NewSessionParams {
+        workspace: &cfg.workspace,
+        session_id,
+        provider: cfg.provider,
+        model: cfg.model.clone(),
+        max_cost_usd: cfg.max_cost_usd,
+        prompt: "interactive session",
+        harness: session.snapshot(),
+        meter: meter.snapshot(),
+    })?;
+
+    eprintln!(
+        "Interactive FreeHand session ready. Type your task, `/undo [--dry-run]`, `:hud`, or `:quit`."
+    );
     loop {
         cancel.store(false, Ordering::Release);
         eprint!("freehand> ");
@@ -1112,10 +1383,17 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
             eprintln!("{}", meter.render_hud(use_color));
             continue;
         }
+        if let Some(rest) = trimmed.strip_prefix("/undo") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                handle_repl_undo(rest, &mut session);
+                continue;
+            }
+        }
 
         let code = run_single_prompt(
             &mut session,
-            trimmed,
+            Some(trimmed),
+            None,
             &provider,
             &sandbox,
             &runner,
@@ -1125,6 +1403,7 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
             stream,
             &cancel,
             audit.as_mut(),
+            &mut store,
         )?;
         if code == ExitCode::from(4) {
             return Ok(code);
@@ -1134,10 +1413,110 @@ fn handle_run(prompt: Option<String>, opts: CliOptions, stream: bool) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
+fn handle_resume(
+    session_id: String,
+    prompt: Option<String>,
+    mut opts: CliOptions,
+    stream: bool,
+) -> Result<ExitCode, String> {
+    let ws_hint = match opts.workspace.clone() {
+        Some(w) => w,
+        None => env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?,
+    };
+    let persisted = SessionStore::load(&ws_hint, &session_id)?;
+
+    // 未显式覆盖时沿用原会话的模型、服务商与预算上限，确保断点续跑不意外绕过 `--max-cost`。
+    if opts.model.is_none() {
+        opts.model = Some(persisted.model.clone());
+    }
+    if opts.provider.is_none() && opts.base_url.is_none() {
+        opts.provider = Some(persisted.provider);
+    }
+    if opts.max_cost_usd.is_none() {
+        opts.max_cost_usd = persisted.max_cost_usd;
+    }
+
+    let (cfg, use_color) = load_config(opts)?;
+    let runner = NativePtyRunner::auto(cfg.shell.as_deref()).map_err(|err| err.to_string())?;
+    let shell_label = runner.shell().kind.label().to_string();
+    let sandbox = build_sandbox(&cfg, Some(shell_label.clone()))?;
+    let mut meter = BudgetMeter::new(&cfg.model, cfg.max_cost_usd, cfg.context_window)?;
+    meter.restore_snapshot(persisted.meter);
+
+    if let Err(exceeded) = meter.check_before_request(0, 0) {
+        eprintln!("{}", exceeded.format_report());
+        let suggested = (exceeded.max_cost_usd * 2.0).max(exceeded.spent_usd + 0.25);
+        eprintln!("Resume Command : freehand-box resume {session_id} --max-cost {suggested:.2}");
+        return Ok(ExitCode::from(4));
+    }
+
+    let mut provider = HttpProvider::from_config(&cfg).map_err(|err| err.to_string())?;
+    if stream {
+        provider = provider.with_streaming(&cfg);
+    }
+
+    let pending_hint: Option<ToolCall> = persisted
+        .pending_tool_call
+        .as_ref()
+        .map(|p| p.to_tool_call());
+    let mut store = SessionStore::open_existing(&cfg.workspace, persisted.clone())?;
+    store.update_runtime_config(cfg.provider, cfg.model.clone(), cfg.max_cost_usd);
+
+    let mut session = FreeHandSession::new(
+        HarnessOptions {
+            workspace: cfg.workspace.clone(),
+            extra_read_roots: cfg.extra_read_roots.clone(),
+            os_sandbox: cfg.os_sandbox,
+            command_timeout: cfg.command_timeout,
+            max_output_bytes: cfg.max_output_bytes,
+            max_response_tokens: cfg.max_response_tokens,
+            max_turns: cfg.max_turns,
+            use_color,
+        },
+        &shell_label,
+        cfg.max_cost_usd,
+    );
+    session.restore_snapshot(persisted.harness);
+    let checkpoints = CheckpointStore::open(&cfg.workspace, &session_id)?;
+    session.set_checkpoint_store(Some(checkpoints));
+
+    let cancel = install_ctrlc_handler();
+    let mut audit = open_audit_writer(&cfg, &session_id)?;
+
+    eprintln!(
+        "[freehand-box v{VERSION}] resuming session={session_id} status={} turns={} spent=${:.4} provider={} model={} stream={}",
+        persisted.status.as_str(),
+        meter.turns(),
+        meter.spent_usd(),
+        provider.endpoint().kind.as_str(),
+        provider.endpoint().wire_model,
+        stream
+    );
+
+    let stdin_is_tty = io::stdin().is_terminal();
+    let interactive_approval = cfg.approval_mode == ApprovalMode::Interactive && stdin_is_tty;
+    run_single_prompt(
+        &mut session,
+        prompt.as_deref(),
+        pending_hint.as_ref(),
+        &provider,
+        &sandbox,
+        &runner,
+        &mut meter,
+        interactive_approval,
+        use_color,
+        stream,
+        &cancel,
+        audit.as_mut(),
+        &mut store,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_prompt(
     session: &mut FreeHandSession,
-    prompt: &str,
+    prompt: Option<&str>,
+    pending_hint: Option<&ToolCall>,
     provider: &HttpProvider,
     sandbox: &SandboxEngine,
     runner: &NativePtyRunner,
@@ -1147,6 +1526,7 @@ fn run_single_prompt(
     stream: bool,
     cancel: &Arc<AtomicBool>,
     mut audit: Option<&mut AuditWriter>,
+    store: &mut SessionStore,
 ) -> Result<ExitCode, String> {
     let mut hud_out = io::stderr();
     let mut stream_observer = CliStreamObserver::new();
@@ -1156,39 +1536,79 @@ fn run_single_prompt(
     } else {
         &mut noop_observer
     };
+    let mut noop_mcp = NoopMcpHost;
     let cancel_opt = Some(Arc::clone(cancel));
+    let session_id = store.session_id().to_string();
 
     let result = if interactive_approval {
         let stdin = io::stdin();
         let stderr = io::stderr();
         let mut gate = TerminalApprovalGate::new(stdin.lock(), stderr.lock(), use_color);
-        session.run_prompt_with_observer(
-            prompt,
-            provider,
-            sandbox,
-            runner,
-            meter,
-            &mut gate,
-            &mut hud_out,
-            audit.as_deref_mut(),
-            observer,
-            cancel_opt,
-        )
+        match prompt {
+            Some(p) if pending_hint.is_none() => session.run_prompt_with_persistence(
+                p,
+                provider,
+                sandbox,
+                runner,
+                meter,
+                &mut gate,
+                &mut hud_out,
+                audit.as_deref_mut(),
+                observer,
+                &mut noop_mcp,
+                Some(store),
+                cancel_opt,
+            ),
+            p => session.resume_with_persistence(
+                p,
+                pending_hint,
+                provider,
+                sandbox,
+                runner,
+                meter,
+                &mut gate,
+                &mut hud_out,
+                audit.as_deref_mut(),
+                observer,
+                &mut noop_mcp,
+                Some(store),
+                cancel_opt,
+            ),
+        }
     } else {
         let stderr = io::stderr();
         let mut gate = DenyAllGate::new(stderr.lock(), use_color);
-        session.run_prompt_with_observer(
-            prompt,
-            provider,
-            sandbox,
-            runner,
-            meter,
-            &mut gate,
-            &mut hud_out,
-            audit.as_deref_mut(),
-            observer,
-            cancel_opt,
-        )
+        match prompt {
+            Some(p) if pending_hint.is_none() => session.run_prompt_with_persistence(
+                p,
+                provider,
+                sandbox,
+                runner,
+                meter,
+                &mut gate,
+                &mut hud_out,
+                audit.as_deref_mut(),
+                observer,
+                &mut noop_mcp,
+                Some(store),
+                cancel_opt,
+            ),
+            p => session.resume_with_persistence(
+                p,
+                pending_hint,
+                provider,
+                sandbox,
+                runner,
+                meter,
+                &mut gate,
+                &mut hud_out,
+                audit.as_deref_mut(),
+                observer,
+                &mut noop_mcp,
+                Some(store),
+                cancel_opt,
+            ),
+        }
     };
     if stream {
         stream_observer.finish_line();
@@ -1210,12 +1630,14 @@ fn run_single_prompt(
                 println!("{}", outcome.final_text);
             }
             if outcome.stop_reason == StopReason::Cancelled {
-                eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+                eprintln!(
+                    "[freehand-box] interrupted; session saved. Resume with: freehand-box resume {session_id}"
+                );
                 return Ok(ExitCode::from(130));
             }
             if outcome.stop_reason == StopReason::MaxTurnsReached {
                 eprintln!(
-                    "[freehand-box] reached max turns ({}); raise with `--max-turns` if needed.",
+                    "[freehand-box] reached max turns ({}); raise with `--max-turns` or continue with `freehand-box resume {session_id}`.",
                     outcome.turns
                 );
             }
@@ -1233,6 +1655,10 @@ fn run_single_prompt(
                 });
             }
             eprintln!("{}", exceeded.format_report());
+            let suggested = (exceeded.max_cost_usd * 2.0).max(exceeded.spent_usd + 0.25);
+            eprintln!(
+                "Resume Command : freehand-box resume {session_id} --max-cost {suggested:.2}"
+            );
             Ok(ExitCode::from(4))
         }
         Err(HarnessError::Pty(PtyError::Cancelled)) => {
@@ -1246,7 +1672,9 @@ fn run_single_prompt(
                     spent_usd: meter.spent_usd(),
                 });
             }
-            eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+            eprintln!(
+                "[freehand-box] interrupted; session saved. Resume with: freehand-box resume {session_id}"
+            );
             Ok(ExitCode::from(130))
         }
         Err(HarnessError::Provider(err)) => {
@@ -1261,12 +1689,18 @@ fn run_single_prompt(
                         spent_usd: meter.spent_usd(),
                     });
                 }
-                eprintln!("[freehand-box] interrupted; session stopped cleanly.");
+                eprintln!(
+                    "[freehand-box] interrupted; session saved. Resume with: freehand-box resume {session_id}"
+                );
                 return Ok(ExitCode::from(130));
             }
-            Err(err.to_string())
+            Err(format!(
+                "{err}\nResume with: freehand-box resume {session_id}"
+            ))
         }
-        Err(HarnessError::Pty(err)) => Err(err.to_string()),
+        Err(HarnessError::Pty(err)) => Err(format!(
+            "{err}\nResume with: freehand-box resume {session_id}"
+        )),
     }
 }
 
@@ -1286,6 +1720,10 @@ USAGE:
 
 COMMANDS:
   run [PROMPT]                   Launch the sandboxed FreeHand loop (single-shot or REPL)
+  resume <SESSION_ID> [PROMPT]   Resume an interrupted, failed, or budget-halted session
+  sessions [--json]              List persisted resumable sessions and checkpoint counts
+  undo [--session ID] [--steps N] [--dry-run]
+                                 Atomically roll back file checkpoints (preserves existing files)
   acp                            Serve Agent Client Protocol (ACP v1) JSON-RPC over stdio
   exec [--] <COMMAND>            Run a command via sandbox, approval gate, OS isolation & PTY
   policy [show|check|test <CMD>] Inspect, validate, or dry-run workspace & command guard policy
@@ -1368,6 +1806,19 @@ fn main() -> ExitCode {
             opts,
             stream,
         }) => handle_run(prompt, opts, stream),
+        Ok(Command::Resume {
+            session_id,
+            prompt,
+            opts,
+            stream,
+        }) => handle_resume(session_id, prompt, opts, stream),
+        Ok(Command::Sessions { as_json, opts }) => handle_sessions(as_json, opts),
+        Ok(Command::Undo {
+            session_id,
+            steps,
+            dry_run,
+            opts,
+        }) => handle_undo(session_id, steps, dry_run, opts),
         Ok(Command::Acp { opts, stream }) => handle_acp(opts, stream),
         Err(msg) => {
             eprintln!("error: {msg}\nRun `freehand-box --help` for usage.");
@@ -1533,6 +1984,52 @@ mod tests {
                 && extra_read_roots == &[PathBuf::from("/approved/docs")]
                 && mcp_allowlist == &[McpAllowEntry { name: "docs".to_string(), command: "/usr/bin/docs-mcp".to_string() }]
         ));
+
+        let resume = parse_cli(&vec_s(&[
+            "resume",
+            "s-123",
+            "--stream",
+            "--max-cost",
+            "1.5",
+            "Keep",
+            "going",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            resume,
+            Command::Resume {
+                ref session_id,
+                prompt: Some(ref p),
+                stream: true,
+                opts: CliOptions {
+                    max_cost_usd: Some(cap),
+                    ..
+                }
+            } if session_id == "s-123" && p == "Keep going" && (cap - 1.5).abs() < f64::EPSILON
+        ));
+
+        assert!(matches!(
+            parse_cli(&vec_s(&["sessions", "--json"])),
+            Ok(Command::Sessions { as_json: true, .. })
+        ));
+        assert!(matches!(
+            parse_cli(&vec_s(&[
+                "undo",
+                "--session",
+                "s-123",
+                "--steps",
+                "2",
+                "--dry-run"
+            ])),
+            Ok(Command::Undo {
+                session_id: Some(ref id),
+                steps: 2,
+                dry_run: true,
+                ..
+            }) if id == "s-123"
+        ));
+        assert!(parse_cli(&vec_s(&["undo", "--steps", "0"])).is_err());
+        assert!(parse_cli(&vec_s(&["resume"])).is_err());
     }
 
     #[test]
